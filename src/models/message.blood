@@ -45,11 +45,15 @@ pub fn Embed.with_url(move e: Embed, url: str) -> Embed { e.url = .Some(url.clon
 pub fn Embed.with_color(move e: Embed, rgb: u32) -> Embed { e.color = .Some(rgb); e }
 /// An ISO 8601 time shown in the footer. `std.time.format_rfc3339` writes one.
 pub fn Embed.with_timestamp(move e: Embed, iso: str) -> Embed { e.timestamp = .Some(iso.clone()); e }
-pub fn Embed.with_footer(move e: Embed, text: str) -> Embed { e.footer = .Some(EmbedFooter { text: text.clone() }); e }
+pub fn Embed.with_footer(move e: Embed, text: str, icon_url: Option<str> = .None) -> Embed {
+    e.footer = .Some(EmbedFooter { text: text.clone(), icon_url: icon_url.clone() })
+    e
+}
 pub fn Embed.with_image(move e: Embed, url: str) -> Embed { e.image = .Some(EmbedMedia { url: url.clone() }); e }
 pub fn Embed.with_thumbnail(move e: Embed, url: str) -> Embed { e.thumbnail = .Some(EmbedMedia { url: url.clone() }); e }
-pub fn Embed.with_author(move e: Embed, name: str, icon_url: Option<str>) -> Embed {
-    e.author = .Some(EmbedAuthor { name: name.clone(), icon_url: icon_url.clone() })
+/// The line above the title. `url` is what the name links to.
+pub fn Embed.with_author(move e: Embed, name: str, icon_url: Option<str> = .None, url: Option<str> = .None) -> Embed {
+    e.author = .Some(EmbedAuthor { name: name.clone(), icon_url: icon_url.clone(), url: url.clone() })
     e
 }
 pub fn Embed.with_field(move e: Embed, name: str, value: str) -> Embed {

@@ -1,9 +1,54 @@
 /// The one error type `bloodycord` calls fail with.
 namespace bloodycord
 
+/// This library's version, for a `/stats`.
+pub const VERSION: str = "0.1.0"
+
+/// Why the bot turned someone away. Shown as it is, this is English; match on it in
+/// `Events.on_failure` to answer in another language.
+@derive(std.Eq)
+pub enum Refusal {
+    GuildOnly,
+    OwnerOnly,
+    /// The person lacks some of these.
+    NeedsPermissions { needed: Permissions },
+    /// The bot lacks some of these.
+    BotNeedsPermissions { needed: Permissions },
+    Cooldown { seconds: u64 },
+    /// A button on an answer to someone else.
+    NotTheirs,
+    /// Discord still lists a command the bot no longer has.
+    UnknownCommand,
+    /// A reason of your own: `fail bloodycord.refuse("The queue is full.")`.
+    Because { why: str },
+}
+
+impl std.Show for Refusal {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .GuildOnly => s.push("Use this command in a server.")
+            .OwnerOnly => s.push("Only the bot's owner can use this command.")
+            .NeedsPermissions { needed } => s.push("You need these permissions: $needed.")
+            .BotNeedsPermissions { needed } => s.push("I need these permissions: $needed.")
+            .Cooldown { seconds } => s.push("Wait $seconds more seconds before using this again.")
+            .NotTheirs => s.push("This is not for you.")
+            .UnknownCommand => s.push("This command no longer exists.")
+            .Because { why } => s.push(why)
+        }
+    }
+}
+
+/// The failure that turns a command down and tells the person `why`.
+pub fn refuse(why: str) -> Error { Error.Refused { reason: .Because { why: why.clone() } } }
+
 /// Why a call failed.
 @derive(std.Eq)
 pub enum Error {
+    /// The bot said no. The person is told why, and nothing is logged.
+    Refused { reason: Refusal },
+    /// A handler's own work failed, such as its database. It is logged, and the person only hears
+    /// that something went wrong.
+    Failed { why: str },
     /// Discord answered with an error. `code` is Discord's own (`50013` is missing permissions)
     /// and `detail` holds the raw `errors` object, or `""`.
     Api { status: u16, code: i64, message: str, detail: str },
@@ -33,7 +78,8 @@ impl std.Show for Error {
             .Transport { detail } => s.push("connection failed: $detail")
             .Decode { what, detail } => s.push("unexpected $what: $detail")
             .Closed { code, reason } => s.push("connection closed ($code) $reason")
-            .Invalid { why } => s.push(why)
+            .Invalid { why } | .Failed { why } => s.push(why)
+            .Refused { reason } => std.Show.show(reason, mut s)
         }
     }
 }

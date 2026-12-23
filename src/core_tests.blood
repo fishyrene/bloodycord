@@ -30,3 +30,9 @@ test "unprivileged intents leave out the three gated ones" {
     assert (bits & INTENT_GUILD_MESSAGES) != 0
     assert Intents.all().bits == 53608447
 }
+
+test "VERSION is the package's version" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"")
+    }
+}

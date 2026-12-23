@@ -117,3 +117,59 @@ test "requests before login never leave" {
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+/// Answers `history` with a fresh message, another, and one from 2015; records what is deleted.
+service Deleted { fn all() -> Vec<RestRequest> }
+priv fn open_deleted() -> std.sync.Mutex<Vec<RestRequest>> { std.sync.Mutex.new([]) }
+priv fn close_deleted(move m: std.sync.Mutex<Vec<RestRequest>>) { let _ = std.sync.Mutex.into_inner(move m) }
+layer OldChannel: Rest, Deleted needs { std.sys.Clock } {
+    let log: std.sync.Mutex<Vec<RestRequest>> = open_deleted()
+    defer close_deleted(move log)
+    fn call(req: RestRequest) -> RestResponse fails { Error } {
+        if req.method == http.Method.Get {
+            let now = Snowflake.new((std.sys.Clock.wall().ns.to_u64() / 1_000_000 - 1_420_070_400_000) << 22)
+            return RestResponse { status: 200, body: "[{\"id\":\"${now.value + 2}\"},{\"id\":\"${now.value + 1}\"},{\"id\":\"400\"}]" }
+        }
+        log.with { mut l => l.push(req.clone()) }
+        RestResponse { status: 204, body: "" }
+    }
+    fn all() -> Vec<RestRequest> { log.with { mut l => l.clone() } }
+}
+
+test "purge leaves messages older than two weeks" {
+    provide { std.sys.Clock.Live, OldChannel } {
+        assert channels.purge(Snowflake.new(5), 10, "tidy")? == 2
+        let sent = Deleted.all()
+        assert sent.len() == 1 && sent[0].path == "/channels/5/messages/bulk-delete" && sent[0].reason == "tidy"
+        assert !sent[0].body.contains("400\"")
+    }
+}
+
+test "purge can spare a message and what came after it" {
+    let stub = reply(http.Method.Get, "/channels/5/messages", 200, "[]")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login("t")
+        assert channels.purge(Snowflake.new(5), 10, "", .Some(Snowflake.new(77)))? == 0
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/channels/5/messages?limit=10&before=77")
+    }
+}
+
+test "text in a path cannot reach another route" {
+    assert bloodycord.internal.segment("a/../b?c") == "a%2F..%2Fb%3Fc" && bloodycord.internal.segment("..") == "%2E%2E"
+    let stub = reply(http.Method.Get, "/invites/..%2Fusers%2F%40me", 200, "{\"code\":\"x\"}")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login("t")
+        assert invites.get("../users/@me")?.code == "x"
+    }
+}
+
+test "the audit log is typed" {
+    let stub = reply(http.Method.Get, "/guilds/5/audit-logs", 200, "{\"audit_log_entries\":[{\"id\":\"7\",\"user_id\":\"2\",\"target_id\":\"3\",\"action_type\":20,\"reason\":\"spam\",\"changes\":[{\"key\":\"nick\"}]}],\"users\":[{\"id\":\"2\",\"username\":\"mod\"}],\"webhooks\":[]}")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login("t")
+        let log = guilds.audit_log(Snowflake.new(5), 1, .Some(AUDIT_MEMBER_KICK))?
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/audit-logs?limit=1&action_type=20")
+        assert log.entries[0].target_id == .Some(Snowflake.new(3)) && log.entries[0].reason == .Some("spam")
+        assert log.author(log.entries[0]) is .Some(user) && user.username == "mod"
+    }
+}

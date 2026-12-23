@@ -44,7 +44,7 @@ layer Admin.Live: Admin needs { bloodycord.Rest } {
 layer NoPing: bloodycord.CommandSet needs { bloodycord.CommandSet } {
     fn specs() -> Vec<bloodycord.CommandSpec> { bloodycord.CommandSet.specs() }
     fn dispatch(mut ctx: bloodycord.Context) -> bool fails { bloodycord.Error } {
-        if ctx.command == "ping" { fail .Invalid { why: "no ping today" } }
+        if ctx.command == "ping" { fail bloodycord.refuse("no ping today") }
         bloodycord.CommandSet.dispatch(mut ctx)?
     }
 }
@@ -74,7 +74,8 @@ test "the derive describes every command for Discord" {
         assert bloodycord.check_specs(specs) == []
         let say = specs[1].clone()
         assert say.name == "say" && say.guild_only && say.cooldown == 5
-        assert say.options[2].choices == ["calm", "loud"]
+        assert say.options[2].choices == [bloodycord.Choice { name: "calm", value: "calm" }, bloodycord.Choice { name: "loud", value: "loud" }]
+        assert say.category == "Fun" && specs[2].category == "Admin"
         assert say.options[0].min == .Some(1) && say.options[0].max == .Some(3) && !say.options[0].required
         assert say.options[1].min is .None && say.options[1].max == .Some(200) && say.options[1].required
         let text = bloodycord.commands_json(specs)
@@ -149,4 +150,46 @@ test "specs Discord would refuse are reported" {
     let sub = bloodycord.CommandSpec { name: "a b" }
     let found = bloodycord.check_specs([a.clone(), a.clone(), sub])
     assert found == ["two commands are called `a`", "`a` cannot be both a command and a group", "`a` cannot be both a command and a group"]
+}
+
+@derive(bloodycord.Commands)
+service Settings {
+    /// Sets the language
+    @bloodycord.command(group: "language")
+    @bloodycord.localize(ru: "Устанавливает язык", pt_BR: "Define o idioma")
+    @bloodycord.options(language: "Which one")
+    @bloodycord.choices(language: "English=en-US | Русский=ru")
+    fn set(mut ctx: bloodycord.Context, language: str) fails { bloodycord.Error }
+}
+layer Settings.Live: Settings needs { bloodycord.Rest } {
+    fn set(mut ctx: bloodycord.Context, language: str) fails { bloodycord.Error } { ctx.reply(language)? }
+}
+
+test "descriptions in other languages and choices with labels" {
+    provide { FakeRest, bloodycord.CommandSet.None, Settings.Live, Settings.Set } {
+        let specs = bloodycord.CommandSet.specs()
+        assert specs[0].descriptions == [("ru", "Устанавливает язык"), ("pt-BR", "Define o idioma")]
+        assert specs[0].options[0].choices[1] == bloodycord.Choice { name: "Русский", value: "ru" }
+        let text = bloodycord.commands_json(specs)
+        assert text.contains("\"description_localizations\":{\"ru\":\"Устанавливает язык\",\"pt-BR\":\"Define o idioma\"}")
+        assert text.contains("{\"name\":\"Русский\",\"value\":\"ru\"}")
+    }
+}
+
+test "the registry gives back what the bot registered" {
+    provide { bloodycord.Registry.Live } {
+        bloodycord.Registry.remember([bloodycord.CommandSpec { name: "a", category: "Fun" }])
+        assert bloodycord.commands()[0].category == "Fun"
+    }
+}
+
+test "only a refusal shows its reason" {
+    provide { FakeRest } {
+        let ctx = press("{\"name\":\"x\"}")?
+        bloodycord.apologize(mut ctx, bloodycord.Error.Refused { reason: .Cooldown { seconds: 3 } })
+        let other = press("{\"name\":\"x\"}")?
+        bloodycord.apologize(mut other, bloodycord.Error.Failed { why: "the disk is full" })
+        assert Sent.all()[0].body.contains("Wait 3 more seconds")
+        assert Sent.all()[1].body.contains("Something went wrong") && !Sent.all()[1].body.contains("disk")
+    }
 }

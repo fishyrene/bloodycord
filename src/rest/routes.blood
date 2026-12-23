@@ -18,13 +18,19 @@ pub fn query(path: str, params: Vec<(str, str)>) -> str {
 /// An ID as a query value, `""` when there is none.
 pub fn id_text(id: Option<bloodycord.Snowflake>) -> str { if id is .Some(value) { "$value" } else { "" } }
 
+/// `text` as one part of a path, so that a `/` or `?` in it cannot reach another route.
+pub fn segment(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    // `.` and `..` would still climb.
+    if out == "." || out == ".." { out.replace(".", "%2E") } else { out }
+}
+
 /// An emoji as the reaction routes want it: `👍` or `name:id`, percent-encoded.
 pub fn emoji_path(emoji: bloodycord.Emoji) -> str {
     let raw = emoji.name.clone() ?? ""
     if emoji.id is .Some(id) { raw.push(":$id") }
-    let out = ""
-    std.url.encode_component(mut out, raw)
-    out
+    segment(raw)
 }
 
 /// Sends a message body, with its files if it has any.
@@ -109,6 +115,29 @@ pub fn delete_messages(channel: bloodycord.Snowflake, messages: Vec<bloodycord.S
         method: http.Method.Post, path: "/channels/$channel/messages/bulk-delete"
         body: std.json.encode(BulkDelete { messages: messages.clone() }), reason: reason.clone()
     })?
+}
+/// Deletes the newest `count` messages and returns how many went. Stops at the first one older
+/// than two weeks: Discord only deletes newer ones in bulk.
+///
+/// `before` spares that message and all after it. In a command, pass `.Some(ctx.interaction.id)`
+/// so that the bot's own "thinking..." is not among them.
+pub fn purge(channel: bloodycord.Snowflake, count: u64, reason: str = "", before: Option<bloodycord.Snowflake> = .None) -> u64 needs { bloodycord.Rest, std.sys.Clock } fails { bloodycord.Error } {
+    let now = std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+    // Two weeks less a minute, so none turns too old on the way.
+    let oldest = now - std.num.min(now, 1_209_540_000)
+    let done: u64 = 0
+    let last = before
+    while done < count {
+        let page = history(channel, std.num.min(count - done, 100), last)?
+        let fresh: Vec<bloodycord.Snowflake> = []
+        for m in page { if m.id.created_ms() > oldest { fresh.push(m.id) } }
+        if fresh.len() == 1 { delete_message(channel, fresh[0], reason)? }
+        if fresh.len() > 1 { delete_messages(channel, fresh, reason)? }
+        done += fresh.len()
+        if fresh.len() < page.len() || page.len() < 100 { return done }
+        last = .Some(fresh[fresh.len() - 1])
+    }
+    done
 }
 /// Publishes an announcement to the channels that follow this one.
 pub fn crosspost(channel: bloodycord.Snowflake, message: bloodycord.Snowflake) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
@@ -333,9 +362,11 @@ pub fn webhooks(guild: bloodycord.Snowflake) -> Vec<bloodycord.Webhook> needs { 
 pub fn scheduled_events(guild: bloodycord.Snowflake) -> Vec<bloodycord.ScheduledEvent> needs { bloodycord.Rest } fails { bloodycord.Error } {
     bloodycord.api.get("/guilds/$guild/scheduled-events?with_user_count=true")?
 }
-/// Recent audit log entries, as JSON: their shape depends on the action.
-pub fn audit_log(guild: bloodycord.Snowflake, limit: u64 = 50) -> std.json.Value needs { bloodycord.Rest } fails { bloodycord.Error } {
-    bloodycord.api.get("/guilds/$guild/audit-logs?limit=$limit")?
+/// What was done in the server, newest first. `action` is an `AUDIT_*` constant and `user` is who
+/// did it. Needs the `VIEW_AUDIT_LOG` permission.
+pub fn audit_log(guild: bloodycord.Snowflake, limit: u64 = 50, action: Option<u64> = .None, user: Option<bloodycord.Snowflake> = .None) -> bloodycord.AuditLog needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let kind = if action is .Some(n) { "$n" } else { "" }
+    bloodycord.api.get(bloodycord.internal.query("/guilds/$guild/audit-logs", [("limit", "$limit"), ("action_type", kind), ("user_id", bloodycord.internal.id_text(user))]))?
 }
 
 /// Users, DMs and the bot's own account.
@@ -378,14 +409,14 @@ pub fn in_channel(channel: bloodycord.Snowflake) -> Vec<bloodycord.Webhook> need
 }
 /// Posts through a webhook and returns the message. `id` and `token` are in the webhook's address.
 pub fn send(id: bloodycord.Snowflake, token: str, message: bloodycord.NewMessage, thread: Option<bloodycord.Snowflake> = .None) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
-    let path = bloodycord.internal.query("/webhooks/$id/$token", [("wait", "true"), ("thread_id", bloodycord.internal.id_text(thread))])
+    let path = bloodycord.internal.query("/webhooks/$id/${bloodycord.internal.segment(token)}", [("wait", "true"), ("thread_id", bloodycord.internal.id_text(thread))])
     bloodycord.internal.send_message<bloodycord.Message>(http.Method.Post, path, message, false)?
 }
 pub fn edit_message(id: bloodycord.Snowflake, token: str, message: bloodycord.Snowflake, changes: bloodycord.NewMessage) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
-    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Patch, "/webhooks/$id/$token/messages/$message", changes, false)?
+    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Patch, "/webhooks/$id/${bloodycord.internal.segment(token)}/messages/$message", changes, false)?
 }
 pub fn delete_message(id: bloodycord.Snowflake, token: str, message: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
-    bloodycord.api.run(bloodycord.RestRequest { method: http.Method.Delete, path: "/webhooks/$id/$token/messages/$message", authorized: false })?
+    bloodycord.api.run(bloodycord.RestRequest { method: http.Method.Delete, path: "/webhooks/$id/${bloodycord.internal.segment(token)}/messages/$message", authorized: false })?
 }
 pub fn delete(id: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
     bloodycord.api.delete("/webhooks/$id", reason)?
@@ -394,6 +425,24 @@ pub fn delete(id: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Res
 /// The bot's application, its commands, and the gateway's address.
 namespace bloodycord.applications
 
+/// Someone in the team that owns an application.
+@derive(std.Json, std.Eq)
+pub struct TeamMember {
+    pub user: bloodycord.User,
+    /// `2` once they accepted the invitation.
+    pub membership_state: u8 = 0,
+    /// `"admin"`, `"developer"` or `"read_only"`.
+    pub role: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Team {
+    pub id: bloodycord.Snowflake,
+    pub name: str = "",
+    pub owner_user_id: Option<bloodycord.Snowflake> = .None,
+    pub members: Vec<TeamMember> = [],
+}
+
 /// The application behind the bot.
 @derive(std.Json, std.Eq)
 pub struct Application {
@@ -401,9 +450,25 @@ pub struct Application {
     pub name: str = "",
     pub description: str = "",
     pub owner: Option<bloodycord.User> = .None,
+    /// Set when a team owns the application. `owner` is then an account that stands for the team.
+    pub team: Option<Team> = .None,
     pub bot_public: Option<bool> = .None,
     pub flags: Option<u64> = .None,
     pub approximate_guild_count: Option<u64> = .None,
+}
+
+/// Who the application belongs to: its owner, or the team members who can change it.
+pub fn Application.owner_ids(app: Application) -> Vec<bloodycord.Snowflake> {
+    let .Some(team) = app.team else { return if app.owner is .Some(owner) { [owner.id] } else { [] } }
+    let out: Vec<bloodycord.Snowflake> = []
+    if team.owner_user_id is .Some(id) { out.push(id) }
+    for m in team.members { if m.membership_state == 2 && m.role != "read_only" && !out.contains(m.user.id) { out.push(m.user.id) } }
+    out
+}
+
+/// The link that adds the bot to a server and asks for `permissions` there.
+pub fn invite_url(app: bloodycord.Snowflake, permissions: bloodycord.Permissions = bloodycord.Permissions {}) -> str {
+    "https://discord.com/oauth2/authorize?client_id=$app&permissions=${permissions.bits}&scope=bot+applications.commands"
 }
 
 /// Where the gateway is, and how many shards Discord suggests.
@@ -432,8 +497,8 @@ pub fn commands(app: bloodycord.Snowflake, guild: Option<bloodycord.Snowflake> =
 namespace bloodycord.invites
 
 pub fn get(code: str) -> bloodycord.Invite needs { bloodycord.Rest } fails { bloodycord.Error } {
-    bloodycord.api.get("/invites/$code?with_counts=true")?
+    bloodycord.api.get("/invites/${bloodycord.internal.segment(code)}?with_counts=true")?
 }
 pub fn delete(code: str, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
-    bloodycord.api.delete("/invites/$code", reason)?
+    bloodycord.api.delete("/invites/${bloodycord.internal.segment(code)}", reason)?
 }

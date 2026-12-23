@@ -108,7 +108,8 @@ pub fn shard_of(guild: bloodycord.Snowflake) -> u64 needs { bloodycord.Gateway }
 }
 
 /// Asks for members whose names start with `query` (`""` for all, which needs the members
-/// intent). They arrive in `Events.on_raw` as `GUILD_MEMBERS_CHUNK`.
+/// intent). They go into the cache if it keeps members, and arrive in `Events.on_raw` as
+/// `GUILD_MEMBERS_CHUNK`.
 pub fn request_members(guild: bloodycord.Snowflake, query: str = "", limit: u64 = 0) needs { bloodycord.Gateway } {
     let w = std.json.Writer.new()
     w.object { mut o =>

@@ -23,21 +23,28 @@ pub struct User {
 /// The display name, or the username when none is set.
 pub fn User.display_name(u: User) -> str { u.global_name.clone() ?? u.username.clone() }
 
+/// The username, with `#1234` after it for bots and the few accounts that still have a number.
+pub fn User.tag(u: User) -> str {
+    if u.discriminator.is_empty() || u.discriminator == "0" { u.username.clone() } else { "${u.username}#${u.discriminator}" }
+}
+
 /// Text that mentions this user in a message.
 pub fn User.mention(u: User) -> str { "<@${u.id}>" }
 
-/// The address of the avatar, or of Discord's default one when none is set.
-pub fn User.avatar_url(u: User) -> str {
+/// The address of the avatar, or of Discord's default one when none is set. `size` is a power of
+/// two from 16 to 4096, or `0` for whatever Discord picks.
+pub fn User.avatar_url(u: User, size: u64 = 0) -> str {
     match u.avatar {
-        .Some(hash) => cdn_image("avatars/${u.id}/$hash", hash)
+        .Some(hash) => cdn_image("avatars/${u.id}/$hash", hash, size)
         .None => "https://cdn.discordapp.com/embed/avatars/${(u.id.value >> 22) % 6}.png"
     }
 }
 
 /// `path` on Discord's CDN, animated when `hash` says the image is.
-priv fn cdn_image(path: str, hash: str) -> str {
+priv fn cdn_image(path: str, hash: str, size: u64) -> str {
     let ext = if hash.starts_with("a_") { "gif" } else { "png" }
-    "https://cdn.discordapp.com/$path.$ext"
+    let query = if size == 0 { "" } else { "?size=$size" }
+    "https://cdn.discordapp.com/$path.$ext$query"
 }
 
 /// A user inside one guild. `user` is missing on the member that comes with a message.
@@ -65,6 +72,13 @@ pub fn Member.display_name(m: Member) -> str {
     if m.nick is .Some(nick) { return nick.clone() }
     if m.user is .Some(user) { return user.display_name() }
     ""
+}
+
+/// The address of the avatar the member has in `guild`, else of their usual one.
+pub fn Member.avatar_url(m: Member, guild: Snowflake, size: u64 = 0) -> str {
+    let user = m.user ?? User { id: Snowflake {} }
+    if m.avatar is .Some(hash) { return cdn_image("guilds/$guild/users/${user.id}/avatars/$hash", hash, size) }
+    user.avatar_url(size)
 }
 
 /// Whether the member has `role`.
