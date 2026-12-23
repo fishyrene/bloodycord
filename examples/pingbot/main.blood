@@ -1,0 +1,101 @@
+/// A small bot: `/ping`, `/roll`, `/ask` with buttons, `/admin kick`, and a `!hello` message.
+///
+///     DISCORD_TOKEN=... blood run pingbot.main
+namespace pingbot
+
+@derive(bloodycord.Commands)
+service Fun {
+    /// Checks that the bot is awake
+    fn ping(mut ctx: bloodycord.Context) fails { bloodycord.Error }
+
+    /// Rolls dice
+    @bloodycord.command(cooldown: 3)
+    @bloodycord.options(sides: "Sides on each die", count: "How many dice")
+    @bloodycord.limits(sides: "2..1000", count: "1..20")
+    fn roll(mut ctx: bloodycord.Context, sides: Option<i64>, count: Option<i64>) fails { bloodycord.Error }
+
+    /// Asks before doing something
+    fn ask(mut ctx: bloodycord.Context) fails { bloodycord.Error }
+}
+
+@derive(bloodycord.Commands)
+service Admin {
+    /// Removes a member from the server
+    @bloodycord.command(group: "admin", guild_only: true, permissions: "KICK_MEMBERS", bot_permissions: "KICK_MEMBERS")
+    @bloodycord.options(who: "The member to remove", reason: "Shown in the audit log")
+    fn kick(mut ctx: bloodycord.Context, who: bloodycord.Member, reason: Option<str>) fails { bloodycord.Error }
+}
+
+layer Fun.Live: Fun needs { bloodycord.Rest, bloodycord.Gateway, bloodycord.Collector, std.sys.Clock, std.sys.Random } {
+    fn ping(mut ctx: bloodycord.Context) fails { bloodycord.Error } {
+        ctx.reply("Pong! ${bloodycord.gateway.latency_ms()} ms")?
+    }
+
+    fn roll(mut ctx: bloodycord.Context, sides: Option<i64>, count: Option<i64>) fails { bloodycord.Error } {
+        let rolls: Vec<str> = []
+        let total: u64 = 0
+        for _i in 0..count ?? 1 {
+            let n = one_to((sides ?? 6).to_u64())
+            total += n
+            rolls.push("$n")
+        }
+        ctx.reply_embed(bloodycord.Embed.new()
+            .with_title("You rolled $total")
+            .with_description(std.text.join(rolls, ", "))
+            .with_color(0xc8102e))?
+    }
+
+    fn ask(mut ctx: bloodycord.Context) fails { bloodycord.Error } {
+        let ids: Vec<str> = [ctx.unique("yes"), ctx.unique("no")]
+        ctx.respond(bloodycord.NewMessage.text("Shall I?").with_row([
+            bloodycord.Component.button(ids[0], "Yes", bloodycord.BUTTON_SUCCESS),
+            bloodycord.Component.button(ids[1], "No", bloodycord.BUTTON_DANGER),
+        ]))?
+        let .Some(press) = ctx.await_press(ids, 30_000) else {
+            let _ = ctx.edit_reply(bloodycord.NewMessage.text("You took too long.").without_components())?
+            return
+        }
+        let answer = if press.custom_id() == ids[0] { "Done!" } else { "Never mind, then." }
+        press.update(bloodycord.NewMessage.text(answer).without_components())?
+    }
+}
+
+/// 1 to `sides`.
+fn one_to(sides: u64) -> u64 needs { std.sys.Random } {
+    let bound: std.rand.Bound = if sides >= 1 { sides } else { 1 }
+    (std.rand.below(bound) catch { std.os.Errno { .. } => 0 }) + 1
+}
+
+layer Admin.Live: Admin needs { bloodycord.Rest } {
+    fn kick(mut ctx: bloodycord.Context, who: bloodycord.Member, reason: Option<str>) fails { bloodycord.Error } {
+        let guild = ctx.guild_id() ?? return
+        let user = who.user ?? return
+        bloodycord.guilds.kick(guild, user.id, reason ?? "No reason given")?
+        ctx.reply("Kicked ${user.display_name()}.")?
+    }
+}
+
+layer Hello: bloodycord.Events needs { bloodycord.Rest, std.Log } {
+    fn on_ready(ready: bloodycord.Ready, shard: u64) fails { bloodycord.Error } {
+        std.Log.info("logged in as ${ready.user.username} on shard $shard, in ${ready.guilds.len()} servers")
+    }
+    /// Reading `content` needs the message content intent, which `main` asks for.
+    fn on_message(message: bloodycord.Message) fails { bloodycord.Error } {
+        if message.is_from_bot() || message.content != "!hello" { return }
+        let _ = bloodycord.channels.reply(message, "Hello!")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodycord.Host, Fun.Live, Fun.Set, Admin.Live, Admin.Set, Hello } {
+        let config = bloodycord.BotConfig {
+            intents: bloodycord.Intents.of(bloodycord.INTENT_GUILDS | bloodycord.INTENT_GUILD_MESSAGES | bloodycord.INTENT_MESSAGE_CONTENT)
+            presence: bloodycord.Presence.watching("the dice")
+        }
+        bloodycord.run(config) catch { e => {
+            std.sys.Stdio.eprintln("The bot stopped: $e")
+            return 1
+        } }
+        0
+    }
+}

@@ -1,0 +1,32 @@
+namespace bloodycord
+
+@derive(std.Json)
+priv struct IdPair { a: Snowflake, b: Option<Snowflake> }
+
+test "snowflakes read strings and numbers and write strings" {
+    let p = std.json.decode<IdPair>("{\"a\":\"175928847299117063\",\"b\":7}")?
+    assert p.a.value == 175928847299117063
+    assert p.b == .Some(Snowflake.new(7))
+    assert p.a.created_ms() == 1462015105796
+    assert std.json.encode(p) == "{\"a\":\"175928847299117063\",\"b\":\"7\"}"
+    assert std.json.decode<IdPair>("{\"a\":\"1\",\"b\":null}")?.b is .None
+    assert (try std.json.decode<IdPair>("{\"a\":\"x\"}")) is .Err(_)
+    assert (try Snowflake.parse("12a")) is .Err(_)
+}
+
+test "permissions parse, combine and print" {
+    let p = Permissions.parse("BAN_MEMBERS | KICK_MEMBERS")?
+    assert p.bits == 6
+    assert p.allows(BAN_MEMBERS) && !p.allows(MANAGE_GUILD)
+    assert Permissions.of(ADMINISTRATOR).allows(MANAGE_GUILD)
+    assert p.names() == ["KICK_MEMBERS", "BAN_MEMBERS"]
+    assert std.json.encode(p) == "\"6\""
+    assert (try Permissions.parse("NOPE")) is .Err(_)
+}
+
+test "unprivileged intents leave out the three gated ones" {
+    let bits = Intents.unprivileged().bits
+    assert (bits & (INTENT_GUILD_MEMBERS | INTENT_GUILD_PRESENCES | INTENT_MESSAGE_CONTENT)) == 0
+    assert (bits & INTENT_GUILD_MESSAGES) != 0
+    assert Intents.all().bits == 53608447
+}

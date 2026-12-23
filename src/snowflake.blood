@@ -1,0 +1,56 @@
+/// Discord IDs. The API sends them as decimal strings, so `Snowflake` reads a string or a number
+/// and always writes a string.
+namespace bloodycord
+
+/// Milliseconds from the Unix epoch to the first second of 2015, where Discord's IDs start.
+pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000
+
+/// The ID of a user, guild, channel, message or anything else Discord names. `0` is no ID.
+@derive(Copy, std.Eq, std.Ord, std.Hash)
+pub struct Snowflake { pub value: u64 = 0 }
+
+/// The ID with this numeric value.
+pub fn Snowflake.new(value: u64) -> Snowflake { Snowflake { value } }
+
+/// Reads an ID from its decimal text, as copied from the Discord app.
+pub fn Snowflake.parse(text: str) -> Snowflake fails { Error } {
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { why: "`$text` is not a Discord ID" }
+    }
+    Snowflake { value }
+}
+
+/// Whether this is an ID at all, not the zero placeholder.
+pub fn Snowflake.is_set(id: Snowflake) -> bool { id.value != 0 }
+
+/// When Discord made this ID, in Unix milliseconds.
+pub fn Snowflake.created_ms(id: Snowflake) -> u64 { (id.value >> 22) + DISCORD_EPOCH_MS }
+
+impl std.Show for Snowflake {
+    fn show(x: Self, mut s: str) { s.push_u64(x.value) }
+}
+
+impl std.Default for Snowflake {
+    fn default() -> Snowflake { Snowflake {} }
+}
+
+impl std.Json for Snowflake {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "${x.value}") }
+    fn from_json(bytes: [u8], mut at: u64) -> Snowflake fails { std.json.Bad } { read_id(bytes, mut at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Snowflake fails { std.json.Bad } { read_id(bytes, mut at)? }
+    fn absent() -> Snowflake fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "id", found: .Other }
+    }
+}
+
+priv fn read_id(bytes: [u8], mut at: u64) -> Snowflake fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start < bytes.len && bytes[start] == '"' {
+        let text = std.Json.from_json<str>(bytes, mut at)?
+        let value = std.num.parse_u64(text) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail std.json.Bad { at: start, expected: "id", found: .Other }
+        }
+        return Snowflake { value }
+    }
+    Snowflake { value: std.Json.from_json<u64>(bytes, mut at)? }
+}

@@ -1,0 +1,67 @@
+/// The JSON inside the frames: the handshake, commands and what Discord sends back.
+namespace bloodycord.rpc
+
+/// The Discord account the app is signed in to.
+@derive(std.Json, std.Eq)
+pub struct User {
+    pub id: str,
+    pub username: str,
+    pub global_name: Option<str> = .None,
+    pub avatar: Option<str> = .None,
+}
+
+/// The name Discord shows for `u`.
+pub fn User.display_name(u: User) -> str { u.global_name.clone() ?? u.username.clone() }
+
+/// Anything Discord sends in a `Frame`: a reply when `nonce` is set, otherwise an event.
+@derive(std.Json, std.Eq)
+pub struct Message {
+    pub cmd: str,
+    pub evt: Option<str> = .None,
+    pub nonce: Option<str> = .None,
+    /// The payload, still as JSON.
+    @std.Json(raw) pub data: str = "null",
+}
+
+/// Why Discord refused or closed.
+@derive(std.Json, std.Eq)
+pub struct Refusal { pub code: i64 = 0, pub message: str = "" }
+
+@derive(std.Json)
+priv struct Hello { v: u64, client_id: str }
+
+@derive(std.Json)
+priv struct Command { cmd: str, @std.Json(raw) args: str, @std.Json(omit_empty) evt: Option<str>, nonce: str }
+
+@derive(std.Json)
+priv struct ActivityArgs { pid: u64, activity: Option<Activity> }
+
+@derive(std.Json)
+priv struct ReadyData { user: User }
+
+/// The first thing to send, in a `Handshake` frame.
+pub fn handshake_json(client_id: str) -> str { std.json.encode(Hello { v: 1, client_id: client_id.clone() }) }
+
+/// A command to send in a `Frame` frame. `args` is JSON and `evt` is only for `SUBSCRIBE` and
+/// `UNSUBSCRIBE`. Discord repeats `nonce` in its reply.
+pub fn command_json(cmd: str, args: str, nonce: str, evt: Option<str> = .None) -> str {
+    std.json.encode(Command { cmd: cmd.clone(), args: args.clone(), evt: evt.clone(), nonce: nonce.clone() })
+}
+
+/// The arguments of `SET_ACTIVITY`. `.None` clears the activity.
+pub fn activity_args_json(pid: u64, activity: Option<Activity>) -> str {
+    std.json.encode(ActivityArgs { pid, activity: activity.clone() })
+}
+
+pub fn read_message(json: str) -> Message fails { Error } { read_json<Message>("message", json)? }
+
+/// The account in a `READY` event's data.
+pub fn read_ready(data: str) -> User fails { Error } { read_json<ReadyData>("READY", data)?.user.clone() }
+
+pub fn read_refusal(json: str) -> Refusal { std.json.decode<Refusal>(json) ?? Refusal { message: json.clone() } }
+
+priv fn read_json<T: std.Json>(what: str, json: str) -> T fails { Error } {
+    std.json.decode<T>(json) catch {
+        bad => fail .Decode { what: what.clone(), detail: bad.format() }
+    }
+}

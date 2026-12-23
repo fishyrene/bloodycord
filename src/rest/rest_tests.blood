@@ -1,0 +1,119 @@
+namespace bloodycord
+
+priv fn reply(method: http.Method, path: str, status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute.text(method, http.StubMatch.Exact { path: "/api/v10$path" }, status, body))
+}
+
+test "routes keep major IDs and fold minor ones" {
+    let a = route_key("GET", "/channels/175928847299117063/messages/175928847299117064?x=1")
+    assert a == RouteKey { route: "GET/channels/:major/messages/:id", major: "175928847299117063" }
+    let b = route_key("PUT", "/channels/175928847299117063/messages/175928847299117064/reactions/%F0/@me")
+    assert b.route == "PUT/channels/:major/messages/:id/reactions"
+    let c = route_key("POST", "/webhooks/175928847299117063/tok/messages/@original")
+    assert c == RouteKey { route: "POST/webhooks/:major/:token/messages/@original", major: "175928847299117063/tok" }
+    assert route_key("GET", "/users/@me").route == "GET/users/@me"
+}
+
+test "an empty bucket holds the next request until it resets" {
+    let l = new_limits()
+    let key = route_key("POST", "/channels/175928847299117063/messages")
+    assert limits_take(mut l, key, 0, true) == 0
+    limits_learn(mut l, key, 0, LimitNews { bucket: "b", limit: 5, remaining: 0, reset_after_ns: 2_000 })
+    assert limits_take(mut l, key, 500, true) == 1_500
+    // Another channel has its own count in the same bucket.
+    assert limits_take(mut l, route_key("POST", "/channels/175928847299117099/messages"), 500, true) == 0
+    for _i in 0..5 { assert limits_take(mut l, key, 2_000, true) == 0 }
+    assert limits_take(mut l, key, 2_000, true) == 2_000
+}
+
+test "the bot stays under 50 requests a second" {
+    let l = new_limits()
+    let key = route_key("GET", "/users/@me")
+    for _i in 0..50 { assert limits_take(mut l, key, 10, true) == 0 }
+    assert limits_take(mut l, key, 10, true) == SECOND_NS
+    assert limits_take(mut l, key, 10, false) == 0
+    assert limits_take(mut l, key, 10 + SECOND_NS, true) == 0
+    limits_block(mut l, key, 10 + SECOND_NS, 700, true)
+    assert limits_take(mut l, key, 10 + SECOND_NS, true) == 700
+}
+
+test "sending a message authorizes, encodes and decodes" {
+    let stub = reply(http.Method.Post, "/channels/5/messages", 200, "{\"id\":\"9\",\"channel_id\":\"5\",\"content\":\"hi\",\"author\":{\"id\":\"1\",\"username\":\"b\",\"bot\":true},\"edited_timestamp\":null,\"nonce\":3}")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login("secret")
+        let m = channels.send(Snowflake.new(5), NewMessage.text("hi").with_embed(Embed.new().with_title("T").with_color(0xff0000)))?
+        assert m.id.value == 9 && m.is_from_bot() && m.content == "hi"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "https://discord.com/api/v10/channels/5/messages"
+        assert sent[0].headers.get("Authorization") == .Some("Bot secret")
+        assert sent[0].body == http.ClientBody.Json { data: "{\"content\":\"hi\",\"embeds\":[{\"title\":\"T\",\"color\":16711680}]}" }
+    }
+}
+
+test "API errors keep Discord's code and detail" {
+    let stub = reply(http.Method.Get, "/users/@me", 401, "{\"message\":\"401: Unauthorized\",\"code\":0}")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login("bad")
+        let e = (try users.me()).err()
+        assert e == .Some(Error.Api { status: 401, code: 0, message: "401: Unauthorized", detail: "" })
+    }
+}
+
+test "a 429 waits and retries, then gives up" {
+    let stub = reply(http.Method.Get, "/users/@me", 429, "{\"message\":\"slow\",\"retry_after\":2.5,\"global\":false}")
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.With(RestConfig { max_retries: 2 }) } {
+        login("t")
+        let e = (try users.me()).err()
+        assert e == .Some(Error.RateLimited { retry_after_ms: 2500, global: false })
+        assert http.ClientStubCtrl.request_count() == 3
+        assert std.sys.Clock.now() == 5_000_000_000
+    }
+}
+
+test "only repeatable requests are retried after a server error" {
+    let stub = reply(http.Method.Get, "/users/@me", 502, "oops").with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Any, 502, "oops"))
+    provide { http.Client.Stub(move stub), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        login(" t\n")
+        assert (try users.me()) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 5
+        http.ClientStubCtrl.clear_requests()
+        assert (try channels.say(Snowflake.new(5), "once")) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "files go out as multipart form data" {
+    let body = std.text.from_utf8(multipart("B", "{\"a\":1}", [File.of_text("a\".txt", "hello")]))?
+    assert body == "--B\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{\"a\":1}\r\n--B\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"a%22.txt\"\r\nContent-Type: application/octet-stream\r\n\r\nhello\r\n--B--\r\n"
+    assert internal.message_body(NewMessage.text("x").with_file(File.of_text("a.txt", "hello"))) == "{\"content\":\"x\",\"attachments\":[{\"id\":0,\"filename\":\"a.txt\"}]}"
+}
+
+test "reactions and queries are percent-encoded" {
+    assert internal.emoji_path(Emoji.unicode("👍")) == "%F0%9F%91%8D"
+    assert internal.emoji_path(Emoji.custom("cat", Snowflake.new(7))) == "cat%3A7"
+    assert internal.query("/a", [("q", "x y"), ("none", ""), ("n", "2")]) == "/a?q=x%20y&n=2"
+}
+
+test "components round-trip, including nested ones" {
+    let c = Component.container([
+        Component.section([Component.text("**hi**")], Component.button("go", "Go", BUTTON_PRIMARY)),
+        Component.separator(),
+    ], .Some(0xff0000))
+    let text = std.json.encode(c)
+    assert text == "{\"type\":17,\"accent_color\":16711680,\"components\":[{\"type\":9,\"components\":[{\"type\":10,\"content\":\"**hi**\"}],\"accessory\":{\"type\":2,\"custom_id\":\"go\",\"style\":1,\"label\":\"Go\"}},{\"type\":14,\"divider\":true}]}"
+    assert std.json.decode<Component>(text)? == c
+}
+
+test "a guild decodes with nulls and unknown fields" {
+    let g = std.json.decode<Guild>("{\"id\":\"1\",\"name\":\"G\",\"icon\":null,\"owner_id\":\"2\",\"roles\":[{\"id\":\"1\",\"name\":\"@everyone\",\"permissions\":\"2048\",\"tags\":{\"x\":null}}],\"new_thing\":{\"a\":[1]},\"member_count\":3}")?
+    assert g.icon_url() is .None && g.member_count == .Some(3)
+    assert g.roles[0].permissions.allows(SEND_MESSAGES)
+}
+
+test "requests before login never leave" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, Auth.Live, Rest.Live } {
+        assert (try users.me()) is .Err(.Invalid { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

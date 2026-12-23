@@ -1,0 +1,312 @@
+/// Messages and what goes in them: embeds, components, attachments, polls and reactions.
+namespace bloodycord
+
+@derive(std.Json, std.Eq)
+pub struct EmbedFooter { @std.Json(omit_empty) pub text: str = "", @std.Json(omit_empty) pub icon_url: Option<str> = .None }
+
+@derive(std.Json, std.Eq)
+pub struct EmbedMedia {
+    @std.Json(omit_empty) pub url: str = "",
+    @std.Json(omit_empty) pub width: Option<u64> = .None,
+    @std.Json(omit_empty) pub height: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct EmbedAuthor {
+    @std.Json(omit_empty) pub name: str = "",
+    @std.Json(omit_empty) pub url: Option<str> = .None,
+    @std.Json(omit_empty) pub icon_url: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct EmbedField { pub name: str, pub value: str, @std.Json(rename: "inline") pub is_inline: bool = false }
+
+/// The rich box under a message. Start with `Embed.new()` and chain the `with_*` calls.
+@derive(std.Json, std.Eq)
+pub struct Embed {
+    @std.Json(omit_empty) pub title: Option<str> = .None,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub url: Option<str> = .None,
+    @std.Json(omit_empty) pub timestamp: Option<str> = .None,
+    @std.Json(omit_empty) pub color: Option<u32> = .None,
+    @std.Json(omit_empty) pub footer: Option<EmbedFooter> = .None,
+    @std.Json(omit_empty) pub image: Option<EmbedMedia> = .None,
+    @std.Json(omit_empty) pub thumbnail: Option<EmbedMedia> = .None,
+    @std.Json(omit_empty) pub author: Option<EmbedAuthor> = .None,
+    @std.Json(omit_empty) pub fields: Vec<EmbedField> = [],
+}
+
+pub fn Embed.new() -> Embed { Embed {} }
+pub fn Embed.with_title(move e: Embed, text: str) -> Embed { e.title = .Some(text.clone()); e }
+pub fn Embed.with_description(move e: Embed, text: str) -> Embed { e.description = .Some(text.clone()); e }
+/// The link the title opens.
+pub fn Embed.with_url(move e: Embed, url: str) -> Embed { e.url = .Some(url.clone()); e }
+/// The bar on the left, as `0xRRGGBB`.
+pub fn Embed.with_color(move e: Embed, rgb: u32) -> Embed { e.color = .Some(rgb); e }
+/// An ISO 8601 time shown in the footer. `std.time.format_rfc3339` writes one.
+pub fn Embed.with_timestamp(move e: Embed, iso: str) -> Embed { e.timestamp = .Some(iso.clone()); e }
+pub fn Embed.with_footer(move e: Embed, text: str) -> Embed { e.footer = .Some(EmbedFooter { text: text.clone() }); e }
+pub fn Embed.with_image(move e: Embed, url: str) -> Embed { e.image = .Some(EmbedMedia { url: url.clone() }); e }
+pub fn Embed.with_thumbnail(move e: Embed, url: str) -> Embed { e.thumbnail = .Some(EmbedMedia { url: url.clone() }); e }
+pub fn Embed.with_author(move e: Embed, name: str, icon_url: Option<str>) -> Embed {
+    e.author = .Some(EmbedAuthor { name: name.clone(), icon_url: icon_url.clone() })
+    e
+}
+pub fn Embed.with_field(move e: Embed, name: str, value: str) -> Embed {
+    e.fields.push(EmbedField { name: name.clone(), value: value.clone() })
+    e
+}
+/// A field that shares its row with the inline fields next to it.
+pub fn Embed.with_inline_field(move e: Embed, name: str, value: str) -> Embed {
+    e.fields.push(EmbedField { name: name.clone(), value: value.clone(), is_inline: true })
+    e
+}
+
+pub const COMPONENT_ACTION_ROW: u8 = 1
+pub const COMPONENT_BUTTON: u8 = 2
+pub const COMPONENT_STRING_SELECT: u8 = 3
+pub const COMPONENT_TEXT_INPUT: u8 = 4
+pub const COMPONENT_USER_SELECT: u8 = 5
+pub const COMPONENT_ROLE_SELECT: u8 = 6
+pub const COMPONENT_MENTIONABLE_SELECT: u8 = 7
+pub const COMPONENT_CHANNEL_SELECT: u8 = 8
+pub const COMPONENT_SECTION: u8 = 9
+pub const COMPONENT_TEXT_DISPLAY: u8 = 10
+pub const COMPONENT_THUMBNAIL: u8 = 11
+pub const COMPONENT_MEDIA_GALLERY: u8 = 12
+pub const COMPONENT_FILE: u8 = 13
+pub const COMPONENT_SEPARATOR: u8 = 14
+pub const COMPONENT_CONTAINER: u8 = 17
+pub const COMPONENT_LABEL: u8 = 18
+
+pub const BUTTON_PRIMARY: u8 = 1
+pub const BUTTON_SECONDARY: u8 = 2
+pub const BUTTON_SUCCESS: u8 = 3
+pub const BUTTON_DANGER: u8 = 4
+pub const BUTTON_LINK: u8 = 5
+pub const BUTTON_PREMIUM: u8 = 6
+
+/// One choice in a string select.
+@derive(std.Json, std.Eq)
+pub struct SelectOption {
+    pub label: str,
+    pub value: str,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub emoji: Option<Emoji> = .None,
+    @std.Json(rename: "default") pub selected: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct MediaItem { pub url: str }
+
+@derive(std.Json, std.Eq)
+pub struct GalleryItem {
+    pub media: MediaItem,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    pub spoiler: bool = false,
+}
+
+/// A button, select, text input or layout block. `kind` says which, and decides which of the
+/// other fields mean something; the functions below fill the right ones in.
+@derive(std.Json, std.Eq)
+pub struct Component {
+    @std.Json(rename: "type") pub kind: u8,
+    @std.Json(omit_empty) pub id: Option<u32> = .None,
+    @std.Json(omit_empty) pub custom_id: Option<str> = .None,
+    @std.Json(omit_empty) pub style: Option<u8> = .None,
+    @std.Json(omit_empty) pub label: Option<str> = .None,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub emoji: Option<Emoji> = .None,
+    @std.Json(omit_empty) pub url: Option<str> = .None,
+    @std.Json(omit_empty) pub sku_id: Option<Snowflake> = .None,
+    @std.Json(omit_empty) pub disabled: Option<bool> = .None,
+    @std.Json(omit_empty) pub options: Vec<SelectOption> = [],
+    @std.Json(omit_empty) pub channel_types: Vec<u8> = [],
+    @std.Json(omit_empty) pub placeholder: Option<str> = .None,
+    @std.Json(omit_empty) pub min_values: Option<u64> = .None,
+    @std.Json(omit_empty) pub max_values: Option<u64> = .None,
+    @std.Json(omit_empty) pub min_length: Option<u64> = .None,
+    @std.Json(omit_empty) pub max_length: Option<u64> = .None,
+    @std.Json(omit_empty) pub required: Option<bool> = .None,
+    @std.Json(omit_empty) pub value: Option<str> = .None,
+    @std.Json(omit_empty) pub values: Vec<str> = [],
+    @std.Json(omit_empty) pub content: Option<str> = .None,
+    @std.Json(omit_empty) pub media: Option<MediaItem> = .None,
+    @std.Json(omit_empty) pub file: Option<MediaItem> = .None,
+    @std.Json(omit_empty) pub items: Vec<GalleryItem> = [],
+    @std.Json(omit_empty) pub divider: Option<bool> = .None,
+    @std.Json(omit_empty) pub spacing: Option<u8> = .None,
+    @std.Json(omit_empty) pub accent_color: Option<u32> = .None,
+    @std.Json(omit_empty) pub spoiler: Option<bool> = .None,
+    @std.Json(omit_empty) pub components: Vec<Component> = [],
+    /// The button or thumbnail beside a section: at most one.
+    @std.Json(omit_empty) pub accessory: Option<Nested> = .None,
+    /// The one input inside a label.
+    @std.Json(omit_empty) pub component: Option<Nested> = .None,
+}
+
+/// The one component another holds. JSON has it as a plain object; `items` has exactly one entry.
+@derive(std.Eq)
+pub struct Nested { pub items: Vec<Component> }
+
+impl std.Json for Nested {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { for c in x.items { std.Json.to_json(c, mut out, mut at) } }
+    fn from_json(bytes: [u8], mut at: u64) -> Nested fails { std.json.Bad } {
+        Nested { items: [std.Json.from_json_at<Component>(bytes, mut at, 0)?] }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Nested fails { std.json.Bad } {
+        Nested { items: [std.Json.from_json_at<Component>(bytes, mut at, depth)?] }
+    }
+    fn absent() -> Nested fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "component", found: .Other } }
+}
+
+/// A button that sends an interaction carrying `custom_id`. `style` is a `BUTTON_*` constant.
+pub fn Component.button(custom_id: str, label: str, style: u8) -> Component {
+    Component { kind: COMPONENT_BUTTON, custom_id: .Some(custom_id.clone()), label: .Some(label.clone()), style: .Some(style) }
+}
+/// A button that opens `url`. Pressing it sends no interaction.
+pub fn Component.link(url: str, label: str) -> Component {
+    Component { kind: COMPONENT_BUTTON, url: .Some(url.clone()), label: .Some(label.clone()), style: .Some(BUTTON_LINK) }
+}
+/// Up to five buttons, or one select, side by side.
+pub fn Component.row(move items: Vec<Component>) -> Component { Component { kind: COMPONENT_ACTION_ROW, components: items } }
+/// A menu of fixed choices.
+pub fn Component.select(custom_id: str, move options: Vec<SelectOption>) -> Component {
+    Component { kind: COMPONENT_STRING_SELECT, custom_id: .Some(custom_id.clone()), options }
+}
+/// A menu Discord fills itself: `kind` is a user, role, mentionable or channel select.
+pub fn Component.entity_select(custom_id: str, kind: u8) -> Component { Component { kind, custom_id: .Some(custom_id.clone()) } }
+/// A text box for a modal. Put it in `Component.labeled` or a row.
+pub fn Component.text_input(custom_id: str, paragraph: bool) -> Component {
+    Component { kind: COMPONENT_TEXT_INPUT, custom_id: .Some(custom_id.clone()), style: .Some(if paragraph { 2 } else { 1 }) }
+}
+/// A titled modal input.
+pub fn Component.labeled(label: str, move input: Component) -> Component {
+    Component { kind: COMPONENT_LABEL, label: .Some(label.clone()), component: .Some(Nested { items: [input] }) }
+}
+/// Markdown text as its own block. Needs `NewMessage.with_layout`.
+pub fn Component.text(markdown: str) -> Component { Component { kind: COMPONENT_TEXT_DISPLAY, content: .Some(markdown.clone()) } }
+/// Text with a button or thumbnail beside it.
+pub fn Component.section(move texts: Vec<Component>, move accessory: Component) -> Component {
+    Component { kind: COMPONENT_SECTION, components: texts, accessory: .Some(Nested { items: [accessory] }) }
+}
+pub fn Component.thumbnail(url: str) -> Component { Component { kind: COMPONENT_THUMBNAIL, media: .Some(MediaItem { url: url.clone() }) } }
+pub fn Component.gallery(urls: Vec<str>) -> Component {
+    Component { kind: COMPONENT_MEDIA_GALLERY, items: [GalleryItem { media: MediaItem { url: url.clone() } } for url in urls] }
+}
+pub fn Component.separator() -> Component { Component { kind: COMPONENT_SEPARATOR, divider: .Some(true) } }
+/// A box around other blocks, with a colored edge when `accent` is set.
+pub fn Component.container(move items: Vec<Component>, accent: Option<u32>) -> Component {
+    Component { kind: COMPONENT_CONTAINER, components: items, accent_color: accent }
+}
+
+pub fn Component.with_emoji(move c: Component, move emoji: Emoji) -> Component { c.emoji = .Some(emoji); c }
+pub fn Component.with_disabled(move c: Component, disabled: bool) -> Component { c.disabled = .Some(disabled); c }
+pub fn Component.with_placeholder(move c: Component, text: str) -> Component { c.placeholder = .Some(text.clone()); c }
+/// How many choices a select takes.
+pub fn Component.with_choices(move c: Component, min: u64, max: u64) -> Component { c.min_values = .Some(min); c.max_values = .Some(max); c }
+/// How long a text input's answer may be.
+pub fn Component.with_length(move c: Component, min: u64, max: u64) -> Component { c.min_length = .Some(min); c.max_length = .Some(max); c }
+pub fn Component.with_required(move c: Component, required: bool) -> Component { c.required = .Some(required); c }
+pub fn Component.with_value(move c: Component, text: str) -> Component { c.value = .Some(text.clone()); c }
+
+@derive(std.Json, std.Eq)
+pub struct Attachment {
+    pub id: Snowflake,
+    @std.Json(omit_empty) pub filename: str = "",
+    pub description: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub size: u64 = 0,
+    @std.Json(omit_empty) pub url: str = "",
+    @std.Json(omit_empty) pub proxy_url: str = "",
+    pub width: Option<u64> = .None,
+    pub height: Option<u64> = .None,
+    pub ephemeral: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Reaction { pub count: u64 = 0, pub me: bool = false, pub emoji: Emoji }
+
+@derive(std.Json, std.Eq)
+pub struct MessageReference {
+    @std.Json(rename: "type") pub kind: u8 = 0,
+    @std.Json(omit_empty) pub message_id: Option<Snowflake> = .None,
+    @std.Json(omit_empty) pub channel_id: Option<Snowflake> = .None,
+    @std.Json(omit_empty) pub guild_id: Option<Snowflake> = .None,
+    @std.Json(omit_empty) pub fail_if_not_exists: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct PollMedia { @std.Json(omit_empty) pub text: Option<str> = .None, @std.Json(omit_empty) pub emoji: Option<Emoji> = .None }
+@derive(std.Json, std.Eq)
+pub struct PollAnswer { @std.Json(omit_empty) pub answer_id: Option<u64> = .None, pub poll_media: PollMedia }
+@derive(std.Json, std.Eq)
+pub struct PollAnswerCount { pub id: u64, pub count: u64 = 0, pub me_voted: bool = false }
+@derive(std.Json, std.Eq)
+pub struct PollResults { pub is_finalized: bool = false, @std.Json(omit_empty) pub answer_counts: Vec<PollAnswerCount> = [] }
+
+@derive(std.Json, std.Eq)
+pub struct Poll {
+    pub question: PollMedia,
+    @std.Json(omit_empty) pub answers: Vec<PollAnswer> = [],
+    /// Only when creating a poll: how many hours it stays open.
+    @std.Json(omit_empty) pub duration: Option<u64> = .None,
+    @std.Json(omit_empty) pub expiry: Option<str> = .None,
+    pub allow_multiselect: bool = false,
+    @std.Json(omit_empty) pub results: Option<PollResults> = .None,
+}
+
+/// A poll that stays open for `hours`.
+pub fn Poll.new(question: str, answers: Vec<str>, hours: u64) -> Poll {
+    Poll {
+        question: PollMedia { text: .Some(question.clone()) }
+        answers: [PollAnswer { poll_media: PollMedia { text: .Some(a.clone()) } } for a in answers]
+        duration: .Some(hours)
+    }
+}
+
+pub const MESSAGE_SUPPRESS_EMBEDS: u64 = 1 << 2
+pub const MESSAGE_EPHEMERAL: u64 = 1 << 6
+pub const MESSAGE_SUPPRESS_NOTIFICATIONS: u64 = 1 << 12
+pub const MESSAGE_COMPONENTS_V2: u64 = 1 << 15
+
+/// A message as Discord sends it.
+@derive(std.Json, std.Eq)
+pub struct Message {
+    pub id: Snowflake,
+    pub channel_id: Snowflake = Snowflake {},
+    pub guild_id: Option<Snowflake> = .None,
+    /// `.None` only in partial updates that leave the author out.
+    pub author: Option<User> = .None,
+    pub member: Option<Member> = .None,
+    /// Empty without the message content intent, except in DMs and messages that mention the bot.
+    @std.Json(omit_empty) pub content: str = "",
+    @std.Json(omit_empty) pub timestamp: str = "",
+    pub edited_timestamp: Option<str> = .None,
+    pub tts: bool = false,
+    pub mention_everyone: bool = false,
+    @std.Json(omit_empty) pub mentions: Vec<User> = [],
+    @std.Json(omit_empty) pub mention_roles: Vec<Snowflake> = [],
+    @std.Json(omit_empty) pub attachments: Vec<Attachment> = [],
+    @std.Json(omit_empty) pub embeds: Vec<Embed> = [],
+    @std.Json(omit_empty) pub reactions: Vec<Reaction> = [],
+    pub pinned: bool = false,
+    pub webhook_id: Option<Snowflake> = .None,
+    @std.Json(rename: "type") pub kind: u8 = 0,
+    pub flags: u64 = 0,
+    pub message_reference: Option<MessageReference> = .None,
+    @std.Json(omit_empty) pub components: Vec<Component> = [],
+    pub poll: Option<Poll> = .None,
+}
+
+/// Whether a bot or webhook wrote the message. Check it to avoid answering yourself.
+pub fn Message.is_from_bot(m: Message) -> bool {
+    if m.webhook_id is .Some(_) { return true }
+    if m.author is .Some(author) { author.bot } else { false }
+}
+
+/// The link that opens this message in Discord.
+pub fn Message.url(m: Message) -> str {
+    let place = if m.guild_id is .Some(id) { "$id" } else { "@me" }
+    "https://discord.com/channels/$place/${m.channel_id}/${m.id}"
+}

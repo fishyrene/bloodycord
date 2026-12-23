@@ -1,0 +1,405 @@
+/// `bloodycord.run`: connects a bot and hands events and commands to your layers.
+namespace bloodycord
+
+/// Everything a bot needs besides its own handlers:
+///
+/// ```blood
+/// pub fn main() fails { bloodycord.Error } {
+///     provide { bloodycord.Host, Fun.Live, Fun.Set, bloodycord.Events.None } {
+///         bloodycord.run(bloodycord.BotConfig {})?
+///     }
+/// }
+/// ```
+///
+/// Put your own `Events` layer in place of `Events.None` to hear about more than commands. To
+/// change a part of the bundle, such as `Cache.None` for `Cache.Live`, provide it in a second
+/// `provide` block inside the first.
+pub bundle Host = { http.Client.Host, ConsoleLog, Auth.Live, Rest.Live, Gateway.Live, Cache.Live, Collector.Live, CommandSet.None }
+
+/// Writes `Info` and above to standard error, one line each.
+pub layer ConsoleLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln("[${level.as_str()}] $msg")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// How the bot connects.
+pub struct BotConfig {
+    /// Which events to receive. The privileged ones have to be turned on in the Developer Portal.
+    pub intents: Intents = Intents.unprivileged(),
+    pub presence: Presence = Presence {},
+    /// How many shards to run. `0` runs as many as Discord suggests.
+    pub shards: u64 = 0,
+    /// How many handlers run at once. `1` keeps events strictly in order.
+    pub workers: u64 = 8,
+    /// People who can use `owner_only` commands, besides the application's owner.
+    pub owners: Vec<Snowflake> = [],
+    /// Whether to register the commands at start, replacing the ones Discord has.
+    pub sync_commands: bool = true,
+    /// Registers the commands in this guild only, for trying them out.
+    pub dev_guild: Option<Snowflake> = .None,
+    /// Socket limits. The default allows the large frames that big guilds send.
+    pub socket: http.WsDialConfig = default_socket(),
+}
+
+priv fn default_socket() -> http.WsDialConfig {
+    http.WsDialConfig { client: http.WsClientConfig { max_frame_bytes: 64 << 20, max_message_bytes: 64 << 20 } }
+}
+
+/// One event on its way from a shard to a worker.
+priv struct Incoming { shard: u64, name: str, data: str }
+
+/// What every task of a running bot shares.
+priv struct Running {
+    config: BotConfig,
+    token: str,
+    url: str,
+    shards: u64,
+    /// How many shards may identify at the same time.
+    concurrency: u64,
+    presence: str,
+    specs: Vec<CommandSpec>,
+    owners: Vec<Snowflake>,
+}
+
+/// Connects the bot and runs until `bloodycord.gateway.stop()` or an error no reconnect can fix,
+/// such as a refused token. Uses the token from `bloodycord.login`, else `DISCORD_TOKEN`.
+pub fn run(config: BotConfig)
+    needs {
+        Rest, Auth, Events, CommandSet, Gateway, Cache, Collector, std.Log, http.HostLookup, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+    } fails { Error } {
+    if (try Auth.token()) is .Err(_) { login_from_env()? }
+    let app = bloodycord.applications.me()?
+    let specs = CommandSet.specs()
+    let problems = check_specs(specs)
+    if !problems.is_empty() { fail .Invalid { why: std.text.join(problems, "; ") } }
+    if config.sync_commands {
+        bloodycord.applications.put_commands(app.id, commands_json(specs, config.dev_guild is .None), config.dev_guild)?
+        std.Log.info("registered ${specs.len()} commands")
+    }
+    let info = bloodycord.applications.gateway()?
+    let shards = if config.shards == 0 { std.num.max(info.shards, 1) } else { config.shards }
+    if info.session_start_limit.remaining < shards {
+        fail .RateLimited { retry_after_ms: info.session_start_limit.reset_after, global: true }
+    }
+    let owners = config.owners.clone()
+    if app.owner is .Some(owner) { owners.push(owner.id) }
+    let bot = Running {
+        config: config.clone()
+        token: Auth.token()?
+        url: info.url
+        shards
+        concurrency: std.num.max(info.session_start_limit.max_concurrency, 1)
+        presence: bloodycord.internal.presence_body(config.presence)
+        specs
+        owners
+    }
+    Gateway.open(shards)
+
+    let events: std.sync.Channel<Incoming> = std.sync.Channel.unbounded()
+    let gate: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let fatal: std.sync.Mutex<Option<Error>> = std.sync.Mutex.new(.None)
+    let cooldowns: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new())
+    scope {
+        let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for shard in 0..shards { readers.push_linear(fork { run_shard(bot, shard, events, gate, fatal) }) }
+        for _i in 0..std.num.max(config.workers, 1) { workers.push_linear(fork { run_worker(bot, events, cooldowns) }) }
+        for t in move readers { std.tasks.Task.join_ok(move t) }
+        // No shard is left to add events, so the workers finish what is queued and end.
+        std.sync.Channel.close(events)
+        for t in move workers { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move events)
+    let _ = std.sync.Mutex.into_inner(move gate)
+    let _ = std.sync.Mutex.into_inner(move cooldowns)
+    if std.sync.Mutex.into_inner(move fatal) is .Some(e) { fail e }
+}
+
+/// Why a shard's socket is no longer in use.
+priv enum SocketEnd { Closed { code: u16, reason: str }, Restart, Stopping }
+
+/// Sleeps, but wakes early once the bot is stopping.
+priv fn nap(ns: u64) needs { Gateway, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    while !Gateway.is_stopping() {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end - now, 250_000_000)))
+    }
+}
+
+/// 0 to `n - 1`, or `0` when the system has no randomness to give.
+priv fn random_below(n: std.rand.Bound) -> u64 needs { std.sys.Random } { std.rand.below(n) catch { std.os.Errno { .. } => 0 } }
+
+/// Waits for this shard's turn to identify: one per slot every five seconds.
+priv fn wait_to_identify(gate: std.sync.Mutex<Vec<u64>>, slot: u64) needs { Gateway, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let at = gate.with { mut free =>
+        while free.len() <= slot { free.push(0) }
+        let mine = std.num.max(free[slot], now)
+        free[slot] = mine + 5_500_000_000
+        mine
+    }
+    nap(at - now)
+}
+
+/// Where to connect: the address Discord gave for resuming when there is a session to resume.
+priv fn socket_url(s: Session, fresh: str) -> str {
+    let base = if can_resume(s) && !s.resume_url.is_empty() { s.resume_url } else { fresh }
+    let slash = if base.ends_with("/") { "" } else { "/" }
+    "$base$slash?v=10&encoding=json"
+}
+
+priv fn run_shard(bot: Running, shard: u64, events: std.sync.Channel<Incoming>, gate: std.sync.Mutex<Vec<u64>>, fatal: std.sync.Mutex<Option<Error>>)
+    needs { Gateway, Cache, Collector, Rest, std.Log, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let s = new_session(Identity { token: bot.token.clone(), intents: bot.config.intents, shard, shard_count: bot.shards, presence: bot.presence.clone() })
+    let failures: u64 = 0
+    while !Gateway.is_stopping() {
+        if !can_resume(s) { wait_to_identify(gate, shard % bot.concurrency) }
+        if Gateway.is_stopping() { return }
+        let url = socket_url(s, bot.url)
+        session_opened(mut s)
+        let dialed = try http.WsConn.connect(url, [], .None, bot.config.socket)
+        match move dialed {
+            .Err(e) => {
+                failures += 1
+                std.Log.warn("shard $shard could not connect: $e")
+                nap(std.num.min(1_000_000_000 << std.num.min(failures, 6), 60_000_000_000))
+            }
+            .Ok(c) => {
+                let ended = try pump_socket(mut c, mut s, shard, events, mut failures)
+                // Closing with 1000 ends the session; any 4xxx keeps it for a resume.
+                let goodbye = if ended is .Ok(.Stopping) { http.WsClose.normal() } else { http.WsClose.Status { code: 4000, reason: "" } }
+                c.close(goodbye, 2000)
+                match ended {
+                    .Ok(.Stopping) => return
+                    .Ok(.Restart) => {
+                        std.Log.info("shard $shard is reconnecting")
+                        nap(1_000_000_000 + random_below(4000) * 1_000_000)
+                    }
+                    .Ok(.Closed { code, reason }) => {
+                        if session_closed(mut s, code) is .Stop { why } {
+                            std.Log.error("shard $shard stopped: $why")
+                            fatal.with { mut slot => slot = .Some(Error.Closed { code, reason: why.clone() }) }
+                            Gateway.stop()
+                            return
+                        }
+                        std.Log.warn("shard $shard was closed ($code) $reason")
+                        failures += 1
+                        nap(std.num.min(1_000_000_000 << std.num.min(failures, 6), 60_000_000_000))
+                    }
+                    .Err(e) => {
+                        std.Log.warn("shard $shard lost its connection: $e")
+                        failures += 1
+                        nap(std.num.min(1_000_000_000 << std.num.min(failures, 6), 60_000_000_000))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether nothing went wrong: there was just nothing to read yet.
+priv fn is_timeout(e: http.WsConnError) -> bool { e is http.WsConnError.Transport(http.FetchError.Timeout {}) }
+
+/// Discord drops a shard that sends more than 120 frames a minute; this stays under it.
+priv const FRAMES_PER_MINUTE: u64 = 110
+
+/// Runs one connection until it ends.
+priv fn pump_socket(mut c: http.WsConn, mut s: Session, shard: u64, events: std.sync.Channel<Incoming>, mut failures: u64) -> SocketEnd
+    needs { Gateway, Cache, Collector, Rest, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    let queue: Vec<str> = []
+    let minute_start = std.sys.Clock.now()
+    let sent_this_minute: u64 = 0
+    let opened = minute_start
+    loop {
+        if Gateway.is_stopping() { return .Stopping }
+        let now = std.sys.Clock.now()
+        if s.next_beat_ns == 0 && now > opened + 20_000_000_000 { return .Restart }
+        if session_is_due(s, now) {
+            if s.awaiting_ack { return .Restart }
+            c.send_text(session_beat(mut s, now), now + 10_000_000_000)?
+        }
+        // Handlers' frames wait until the session is up.
+        if !s.session_id.is_empty() { queue.append_move(Gateway.take(shard)) }
+        if now >= minute_start + 60_000_000_000 {
+            minute_start = now
+            sent_this_minute = 0
+        }
+        let ready_to_send = std.num.min(queue.len(), FRAMES_PER_MINUTE - sent_this_minute)
+        for i in 0..ready_to_send { c.send_text(queue[i], now + 10_000_000_000)? }
+        sent_this_minute += ready_to_send
+        queue = queue.slice(ready_to_send, queue.len())
+        let wake = now + 250_000_000
+        if s.next_beat_ns != 0 { wake = std.num.min(wake, std.num.max(s.next_beat_ns, now + 1_000_000)) }
+        let read = try c.next_event(wake)
+        if read is .Err(e) { if is_timeout(e) { continue } }
+        let got = read?
+        match got {
+            .None => return .Closed { code: 1006, reason: "the socket ended" }
+            .Some(http.WsEvent.Closed(http.WsClosed.Clean(http.WsClose.Status { code, reason }))) => return .Closed { code, reason: reason.clone() }
+            .Some(http.WsEvent.Closed(_)) => return .Closed { code: 1006, reason: "no reason given" }
+            .Some(http.WsEvent.Message(http.WsMessage.Text(text))) => {
+                let steps = session_receive(mut s, text, std.sys.Clock.now(), random_below(1000)) catch {
+                    e => {
+                        std.Log.warn("shard $shard could not read a frame: $e")
+                        continue
+                    }
+                }
+                Gateway.set_latency(shard, s.latency_ns)
+                for step in steps {
+                    match step {
+                        .Send { text } => c.send_text(text, std.sys.Clock.now() + 10_000_000_000)?
+                        .Reconnect => return .Restart
+                        .Dispatch { name, data } => {
+                            if name == "READY" || name == "RESUMED" {
+                                failures = 0
+                                std.Log.info("shard $shard is ready")
+                            }
+                            take_event(shard, name, data, events)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Updates the cache, hands presses to whoever waits for them, and queues the rest.
+priv fn take_event(shard: u64, name: str, data: str, events: std.sync.Channel<Incoming>) needs { Cache, Collector, std.Log } {
+    Cache.apply(name, data) catch { e => std.Log.warn("could not cache $name: $e") }
+    if name == "INTERACTION_CREATE" {
+        if (try bloodycord.internal.decode<Interaction>(name, data)) is .Ok(i) {
+            if i.kind == INTERACTION_COMPONENT && Collector.offer(i) == .Taken { return }
+        }
+    }
+    let _ = events.try_send(Incoming { shard, name: name.clone(), data: data.clone() })
+}
+
+priv fn run_worker(bot: Running, events: std.sync.Channel<Incoming>, cooldowns: std.sync.Mutex<Map<str, u64>>)
+    needs { Rest, Events, CommandSet, Collector, std.Log, std.sys.Clock } {
+    loop {
+        let e = events.recv() catch { std.sync.ChannelClosed {} => break }
+        if e.name == "INTERACTION_CREATE" {
+            handle_interaction(bot, e.data, cooldowns)
+        } else {
+            handle_event(e) catch { error => {
+                std.Log.error("${e.name} handler failed: $error")
+                Events.on_error(e.name, error)
+            } }
+        }
+        Events.on_raw(e.name, e.data) catch { error => {
+            std.Log.error("raw ${e.name} handler failed: $error")
+            Events.on_error(e.name, error)
+        } }
+    }
+}
+
+priv fn handle_event(e: Incoming) needs { Events } fails { Error } {
+    let name = e.name.clone()
+    match name {
+        "READY" => Events.on_ready(bloodycord.internal.decode<Ready>(name, e.data)?, e.shard)?
+        "GUILD_CREATE" => {
+            let g = bloodycord.internal.decode<Guild>(name, e.data)?
+            if !g.unavailable { Events.on_guild_join(g)? }
+        }
+        "GUILD_UPDATE" => Events.on_guild_update(bloodycord.internal.decode<Guild>(name, e.data)?)?
+        "GUILD_DELETE" => Events.on_guild_leave(bloodycord.internal.decode<GuildGone>(name, e.data)?)?
+        "CHANNEL_CREATE" => Events.on_channel_create(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "CHANNEL_UPDATE" => Events.on_channel_update(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "CHANNEL_DELETE" => Events.on_channel_delete(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "THREAD_CREATE" => Events.on_thread_create(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "THREAD_UPDATE" => Events.on_thread_update(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "THREAD_DELETE" => Events.on_thread_delete(bloodycord.internal.decode<Channel>(name, e.data)?)?
+        "GUILD_MEMBER_ADD" => Events.on_member_join(bloodycord.internal.decode<Member>(name, e.data)?)?
+        "GUILD_MEMBER_UPDATE" => Events.on_member_update(bloodycord.internal.decode<Member>(name, e.data)?)?
+        "GUILD_MEMBER_REMOVE" => Events.on_member_leave(bloodycord.internal.decode<MemberGone>(name, e.data)?)?
+        "GUILD_BAN_ADD" => Events.on_ban(bloodycord.internal.decode<MemberGone>(name, e.data)?)?
+        "GUILD_BAN_REMOVE" => Events.on_unban(bloodycord.internal.decode<MemberGone>(name, e.data)?)?
+        "GUILD_ROLE_CREATE" => Events.on_role_create(bloodycord.internal.decode<RoleEvent>(name, e.data)?)?
+        "GUILD_ROLE_UPDATE" => Events.on_role_update(bloodycord.internal.decode<RoleEvent>(name, e.data)?)?
+        "GUILD_ROLE_DELETE" => Events.on_role_delete(bloodycord.internal.decode<RoleGone>(name, e.data)?)?
+        "MESSAGE_CREATE" => Events.on_message(bloodycord.internal.decode<Message>(name, e.data)?)?
+        "MESSAGE_UPDATE" => Events.on_message_edit(bloodycord.internal.decode<Message>(name, e.data)?)?
+        "MESSAGE_DELETE" => Events.on_message_delete(bloodycord.internal.decode<MessageDelete>(name, e.data)?)?
+        "MESSAGE_DELETE_BULK" => Events.on_message_delete_bulk(bloodycord.internal.decode<MessageDeleteBulk>(name, e.data)?)?
+        "MESSAGE_REACTION_ADD" => Events.on_reaction_add(bloodycord.internal.decode<ReactionEvent>(name, e.data)?)?
+        "MESSAGE_REACTION_REMOVE" => Events.on_reaction_remove(bloodycord.internal.decode<ReactionEvent>(name, e.data)?)?
+        "TYPING_START" => Events.on_typing(bloodycord.internal.decode<TypingStart>(name, e.data)?)?
+        "VOICE_STATE_UPDATE" => Events.on_voice_state(bloodycord.internal.decode<VoiceState>(name, e.data)?)?
+        "INVITE_CREATE" => Events.on_invite_create(bloodycord.internal.decode<InviteEvent>(name, e.data)?)?
+        _ => {}
+    }
+}
+
+priv fn handle_interaction(bot: Running, data: str, cooldowns: std.sync.Mutex<Map<str, u64>>)
+    needs { Rest, Events, CommandSet, Collector, std.Log, std.sys.Clock } {
+    let interaction = bloodycord.internal.decode<Interaction>("interaction", data) catch {
+        e => {
+            std.Log.error("could not read an interaction: $e")
+            return
+        }
+    }
+    let ctx = Context.of(interaction)
+    route_interaction(bot, mut ctx, cooldowns) catch { error => {
+        // A refusal is for the person, not the log.
+        if !(error is .Invalid { .. }) { std.Log.error("/${ctx.command}${ctx.custom_id()} failed: $error") }
+        if !Events.on_failure(mut ctx, error) { apologize(mut ctx, error) }
+    } }
+}
+
+priv fn route_interaction(bot: Running, mut ctx: Context, cooldowns: std.sync.Mutex<Map<str, u64>>)
+    needs { Rest, Events, CommandSet, Collector, std.sys.Clock } fails { Error } {
+    match ctx.interaction.kind {
+        INTERACTION_COMMAND => {
+            for spec in bot.specs {
+                if spec.name != ctx.command || spec.kind != ctx.interaction.data.kind { continue }
+                check_use(spec, ctx, bot.owners)?
+                check_cooldown(spec, ctx.user().id, cooldowns, std.sys.Clock.now())?
+            }
+            if !CommandSet.dispatch(mut ctx)? { fail .Invalid { why: "This command no longer exists." } }
+        }
+        INTERACTION_COMPONENT => {
+            if Collector.offer(ctx.interaction) == .NotTheirs { fail .Invalid { why: "This is not for you." } }
+            Events.on_component(mut ctx)?
+        }
+        INTERACTION_MODAL => Events.on_modal(mut ctx)?
+        INTERACTION_AUTOCOMPLETE => {
+            let found = Events.on_autocomplete(ctx)?
+            found.truncate(25)
+            ctx.suggest(found)?
+        }
+        _ => {}
+    }
+}
+
+/// Fails with the reason `ctx` may not use `spec`, if there is one.
+priv fn check_use(spec: CommandSpec, ctx: Context, owners: Vec<Snowflake>) fails { Error } {
+    if spec.guild_only && ctx.guild_id() is .None { fail .Invalid { why: "Use this command in a server." } }
+    if spec.owner_only && !owners.contains(ctx.user().id) { fail .Invalid { why: "Only the bot's owner can use this command." } }
+    if spec.permissions.bits != 0 && !ctx.can(spec.permissions.bits) { fail .Invalid { why: "You need these permissions: ${spec.permissions}." } }
+    if spec.bot_permissions.bits != 0 && !ctx.interaction.app_permissions.allows(spec.bot_permissions.bits) {
+        fail .Invalid { why: "I need these permissions: ${spec.bot_permissions}." }
+    }
+}
+
+/// Starts the person's cooldown on `spec`, or fails while one is running.
+priv fn check_cooldown(spec: CommandSpec, user: Snowflake, cooldowns: std.sync.Mutex<Map<str, u64>>, now: u64) fails { Error } {
+    if spec.cooldown == 0 { return }
+    let key = "$user ${spec.name}"
+    let left = cooldowns.with { mut until =>
+        let ends = until.lookup(key) ?? 0
+        if ends > now { ends - now } else {
+            if until.len() > 10_000 { until.clear() }
+            until.insert(key, now + spec.cooldown * 1_000_000_000)
+            0
+        }
+    }
+    if left > 0 { fail .Invalid { why: "Wait ${left / 1_000_000_000 + 1} more seconds before using this again." } }
+}

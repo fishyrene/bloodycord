@@ -1,0 +1,72 @@
+/// Waiting for a button press or select inside the command that sent it.
+namespace bloodycord
+
+/// Whether an interaction was one somebody is waiting for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Offer { Taken, NotTheirs, Unwanted }
+
+/// Matches presses with the handlers waiting for them. Handlers use `ctx.await_press`.
+pub service Collector {
+    /// Starts waiting for any of `ids`, pressed by `by` (or anyone). Returns a ticket.
+    fn watch(ids: Vec<str>, by: Option<Snowflake>) -> u64
+    fn offer(press: Interaction) -> Offer
+    /// The press `ticket` was waiting for, once it has come.
+    fn collect(ticket: u64) -> Option<Interaction>
+    fn forget(ticket: u64)
+}
+
+priv struct Waiter { ticket: u64, ids: Vec<str>, by: Option<Snowflake>, got: Option<Interaction> }
+priv struct Waiters { next: u64, list: Vec<Waiter> }
+
+priv fn open_waiters() -> std.sync.Mutex<Waiters> { std.sync.Mutex.new(Waiters { next: 1, list: [] }) }
+priv fn close_waiters(move m: std.sync.Mutex<Waiters>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Collector.Live: Collector {
+    let state: std.sync.Mutex<Waiters> = open_waiters()
+    defer close_waiters(move state)
+    fn watch(ids: Vec<str>, by: Option<Snowflake>) -> u64 {
+        state.with { mut s =>
+            let ticket = s.next
+            s.next += 1
+            s.list.push(Waiter { ticket, ids: ids.clone(), by, got: .None })
+            ticket
+        }
+    }
+    fn offer(press: Interaction) -> Offer { state.with { mut s => offer_press(mut s, press) } }
+    fn collect(ticket: u64) -> Option<Interaction> { state.with { mut s => take_press(mut s, ticket) } }
+    fn forget(ticket: u64) { state.with { mut s => s.list.retain { w => w.ticket != ticket } } }
+}
+
+priv fn offer_press(mut s: Waiters, press: Interaction) -> Offer {
+    let who = if press.member is .Some(m) { m.user.clone() } else { press.user.clone() }
+    let presser = if who is .Some(u) { u.id } else { Snowflake {} }
+    for w in mut s.list {
+        if w.got is .Some(_) || !w.ids.contains(press.data.custom_id) { continue }
+        if w.by is .Some(id) { if id != presser { return .NotTheirs } }
+        w.got = .Some(press.clone())
+        return .Taken
+    }
+    .Unwanted
+}
+
+priv fn take_press(mut s: Waiters, ticket: u64) -> Option<Interaction> {
+    for w in mut s.list { if w.ticket == ticket { return std.mem.take(mut w.got) } }
+    .None
+}
+
+/// Waits up to `timeout_ms` for a press on one of `custom_ids` by the person who used this
+/// command, or by anyone when `anyone` is true. Answer the press through the context returned.
+///
+/// The wait takes up one of `BotConfig.workers`, so keep it short on a busy bot. IDs from
+/// `ctx.unique` keep two uses of a command apart.
+pub fn Context.await_press(c: Context, custom_ids: Vec<str>, timeout_ms: u64, anyone: bool = false) -> Option<Context> needs { Collector, std.sys.Clock } {
+    let by: Option<Snowflake> = if anyone { .None } else { .Some(c.user().id) }
+    let ticket = Collector.watch(custom_ids, by)
+    defer Collector.forget(ticket)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if Collector.collect(ticket) is .Some(press) { return .Some(Context.of(press.clone())) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

@@ -1,0 +1,203 @@
+/// The gateway protocol as plain state: text in, steps out. The socket lives in `shard.blood`,
+/// so every reconnect rule here can be tested without one.
+namespace bloodycord
+
+pub const OP_DISPATCH: i64 = 0
+pub const OP_HEARTBEAT: i64 = 1
+pub const OP_IDENTIFY: i64 = 2
+pub const OP_PRESENCE_UPDATE: i64 = 3
+pub const OP_VOICE_STATE_UPDATE: i64 = 4
+pub const OP_RESUME: i64 = 6
+pub const OP_RECONNECT: i64 = 7
+pub const OP_REQUEST_GUILD_MEMBERS: i64 = 8
+pub const OP_INVALID_SESSION: i64 = 9
+pub const OP_HELLO: i64 = 10
+pub const OP_HEARTBEAT_ACK: i64 = 11
+
+/// One frame on the gateway. `d` is the payload as raw JSON.
+@derive(std.Json, std.Eq)
+pub struct GatewayPayload {
+    pub op: i64,
+    @std.Json(raw) pub d: str = "null",
+    pub s: Option<u64> = .None,
+    pub t: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Hello { heartbeat_interval: u64 }
+
+/// The start of a session: who the bot is, and how to resume.
+@derive(std.Json, std.Eq)
+pub struct Ready {
+    pub v: u64 = 0,
+    pub user: User,
+    pub session_id: str,
+    pub resume_gateway_url: str,
+    pub guilds: Vec<Guild> = [],
+}
+
+/// What a shard has to know to say who it is.
+priv struct Identity { token: str, intents: Intents, shard: u64, shard_count: u64, presence: str }
+
+priv struct Session {
+    who: Identity,
+    seq: Option<u64> = .None,
+    session_id: str = "",
+    resume_url: str = "",
+    beat_every_ns: u64 = 0,
+    /// `0` until Hello arrives.
+    next_beat_ns: u64 = 0,
+    last_beat_ns: u64 = 0,
+    awaiting_ack: bool = false,
+    latency_ns: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+priv enum GatewayStep {
+    Send { text: str },
+    Dispatch { name: str, data: str },
+    /// Drop the socket and connect again.
+    Reconnect,
+}
+
+/// What to do after the socket closes.
+@derive(std.Eq, std.Show)
+priv enum AfterClose {
+    Resume,
+    Identify,
+    /// Trying again cannot help.
+    Stop { why: str },
+}
+
+priv fn new_session(move who: Identity) -> Session { Session { who } }
+
+priv fn can_resume(s: Session) -> bool { !s.session_id.is_empty() && s.seq is .Some(_) }
+
+priv fn forget_session(mut s: Session) {
+    s.session_id = ""
+    s.resume_url = ""
+    s.seq = .None
+}
+
+/// Readies `s` for a fresh socket. The session itself stays, so it can resume.
+priv fn session_opened(mut s: Session) {
+    s.next_beat_ns = 0
+    s.awaiting_ack = false
+}
+
+priv fn heartbeat_text(s: Session) -> str {
+    let last = if s.seq is .Some(n) { "$n" } else { "null" }
+    "{\"op\":1,\"d\":$last}"
+}
+
+priv fn identify_text(who: Identity) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_i64("op", OP_IDENTIFY)
+        o.field_object("d") { mut d =>
+            d.field_str("token", who.token)
+            d.field_u64("intents", who.intents.bits)
+            d.field_object("properties") { mut p =>
+                p.field_str("os", os_name())
+                p.field_str("browser", "blood")
+                p.field_str("device", "blood")
+            }
+            d.field_u64("large_threshold", 250)
+            d.field_array("shard") { mut a =>
+                a.u64(who.shard)
+                a.u64(who.shard_count)
+            }
+            if !who.presence.is_empty() {
+                try { d.field_raw("presence", who.presence)? } catch { std.json.Bad { .. } => d.field_null("presence") }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Windows => "windows"
+        _ => "linux"
+    }
+}
+
+priv fn resume_text(s: Session) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_i64("op", OP_RESUME)
+        o.field_object("d") { mut d =>
+            d.field_str("token", s.who.token)
+            d.field_str("session_id", s.session_id)
+            d.field_u64("seq", s.seq ?? 0)
+        }
+    }
+    w.finish()
+}
+
+/// Takes in one frame. `jitter` (0 to 999) spreads out first heartbeats, as Discord asks.
+priv fn session_receive(mut s: Session, text: str, now: u64, jitter: u64) -> Vec<GatewayStep> fails { Error } {
+    let p = bloodycord.internal.decode<GatewayPayload>("gateway frame", text)?
+    if p.s is .Some(n) { s.seq = .Some(n) }
+    if p.op == OP_HELLO {
+        let hello = bloodycord.internal.decode<Hello>("gateway hello", p.d)?
+        s.beat_every_ns = std.num.max(hello.heartbeat_interval, 1) * 1_000_000
+        s.next_beat_ns = now + s.beat_every_ns / 1000 * jitter + 1
+        return [.Send { text: if can_resume(s) { resume_text(s) } else { identify_text(s.who) } }]
+    }
+    if p.op == OP_HEARTBEAT {
+        s.last_beat_ns = now
+        return [.Send { text: heartbeat_text(s) }]
+    }
+    if p.op == OP_HEARTBEAT_ACK {
+        s.awaiting_ack = false
+        s.latency_ns = now - std.num.min(now, s.last_beat_ns)
+        return []
+    }
+    if p.op == OP_RECONNECT { return [.Reconnect] }
+    if p.op == OP_INVALID_SESSION {
+        if p.d != "true" { forget_session(mut s) }
+        return [.Reconnect]
+    }
+    if p.op == OP_DISPATCH {
+        let name = p.t.clone() ?? ""
+        if name == "READY" {
+            let ready = bloodycord.internal.decode<Ready>("READY event", p.d)?
+            s.session_id = ready.session_id.clone()
+            s.resume_url = ready.resume_gateway_url.clone()
+        }
+        return [.Dispatch { name, data: p.d.clone() }]
+    }
+    // Opcodes newer than this library carry nothing it needs.
+    []
+}
+
+/// Whether a heartbeat should go out now. If `awaiting_ack` is still set then, the server never
+/// answered the last one and is gone.
+priv fn session_is_due(s: Session, now: u64) -> bool { s.next_beat_ns != 0 && now >= s.next_beat_ns }
+
+/// The next heartbeat's text, noting that it was sent.
+priv fn session_beat(mut s: Session, now: u64) -> str {
+    s.awaiting_ack = true
+    s.last_beat_ns = now
+    s.next_beat_ns = now + s.beat_every_ns
+    heartbeat_text(s)
+}
+
+/// What close `code` means, forgetting the session when Discord has.
+priv fn session_closed(mut s: Session, code: u16) -> AfterClose {
+    let stop = match code {
+        4004 => "Discord refused the bot token"
+        4010 => "Discord refused the shard number"
+        4011 => "this bot is in too many guilds for so few shards"
+        4012 => "Discord no longer supports this gateway version"
+        4013 => "Discord does not know one of the intents"
+        4014 => "the bot asks for a privileged intent that is off in the Developer Portal"
+        _ => ""
+    }
+    if !stop.is_empty() { return .Stop { why: stop } }
+    // 1000 and 1001 end the session on Discord's side too.
+    if code == 4007 || code == 4009 || code == 1000 || code == 1001 { forget_session(mut s) }
+    if can_resume(s) { .Resume } else { .Identify }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "presence"
+    version: "0.1.0"
+    entry: "presence.main"
+    deps: [
+        Dep { name: "bloodycord.rpc", source: .Path { path: "../../rpc" }, allow_ffi: true, caps: [.Clock, .Env, .Net] }
+    ]
+}

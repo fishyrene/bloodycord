@@ -1,0 +1,20 @@
+/// Rich Presence and the rest of Discord's local RPC: a connection to the Discord app on this
+/// computer. It needs no bot token and doesn't use `bloodycord` or `http`. The C bindings are
+/// only for named pipes on Windows and the process id.
+Package {
+    name: "bloodycord.rpc"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Net]
+    ffi: Ffi {
+        symbols: [
+            "getpid",
+            "GetCurrentProcessId",
+            "CreateFileW",
+            "PeekNamedPipe",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "GetLastError",
+        ]
+    }
+}

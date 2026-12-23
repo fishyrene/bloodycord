@@ -1,0 +1,182 @@
+/// `Context`: what a command, button or modal handler gets, and how it answers.
+namespace bloodycord
+
+/// A suggestion in autocomplete, or a fixed choice of an option.
+@derive(std.Json, std.Eq)
+pub struct Choice { pub name: str, pub value: str }
+
+/// Whether Discord has had its answer yet. It wants one within three seconds.
+@derive(Copy, std.Eq, std.Show)
+pub enum Answer { Waiting, Deferred, Sent }
+
+/// One interaction being handled.
+pub struct Context {
+    pub interaction: Interaction,
+    /// The command as typed, such as `"ping"` or `"admin kick"`. `""` for other interactions.
+    pub command: str = "",
+    /// The options of the command or subcommand used.
+    pub options: Vec<InteractionOption> = [],
+    pub answer: Answer = .Waiting,
+}
+
+/// Unpacks subcommands so `command` and `options` describe what was really used.
+pub fn Context.of(move interaction: Interaction) -> Context {
+    let path = ""
+    let options: Vec<InteractionOption> = interaction.data.options.clone()
+    if interaction.kind == INTERACTION_COMMAND || interaction.kind == INTERACTION_AUTOCOMPLETE {
+        path = interaction.data.name.clone()
+        while options.len() == 1 && options[0].kind <= OPTION_GROUP {
+            path.push(" ${options[0].name}")
+            let inner = options[0].options.clone()
+            options = inner
+        }
+    }
+    Context { interaction, command: path, options }
+}
+
+/// Who used the command or pressed the button.
+pub fn Context.user(c: Context) -> User {
+    if c.interaction.member is .Some(member) { if member.user is .Some(user) { return user.clone() } }
+    c.interaction.user.clone() ?? User { id: Snowflake {} }
+}
+
+/// The same person as a guild member, with roles and permissions. `.None` in DMs.
+pub fn Context.member(c: Context) -> Option<Member> { c.interaction.member.clone() }
+pub fn Context.guild_id(c: Context) -> Option<Snowflake> { c.interaction.guild_id }
+pub fn Context.channel_id(c: Context) -> Snowflake { c.interaction.channel_id ?? Snowflake {} }
+/// The language of the person's Discord app, such as `"en-GB"`.
+pub fn Context.locale(c: Context) -> str { c.interaction.locale.clone() ?? "en-US" }
+/// The pressed button's or submitted modal's ID.
+pub fn Context.custom_id(c: Context) -> str { c.interaction.data.custom_id.clone() }
+/// What was picked in a select.
+pub fn Context.values(c: Context) -> Vec<str> { c.interaction.data.values.clone() }
+
+/// Whether the person has every permission in `bits` here. Always false in DMs.
+pub fn Context.can(c: Context, bits: u64) -> bool {
+    if c.interaction.member is .Some(member) { (member.permissions ?? Permissions {}).allows(bits) } else { false }
+}
+
+/// `label` made unique to this interaction, for the ID of a button only this message has.
+pub fn Context.unique(c: Context, label: str) -> str { "$label:${c.interaction.id}" }
+
+/// What was typed into the modal input `custom_id`, or `""`.
+pub fn Context.field(c: Context, custom_id: str) -> str { find_input(c.interaction.data.components, custom_id) ?? "" }
+
+priv fn find_input(list: Vec<Component>, custom_id: str) -> Option<str> {
+    for c in list {
+        if c.custom_id is .Some(id) { if id == custom_id { return .Some(c.value.clone() ?? "") } }
+        if find_input(c.components, custom_id) is .Some(text) { return .Some(text) }
+        if c.component is .Some(inner) { if find_input(inner.items, custom_id) is .Some(text) { return .Some(text) } }
+    }
+    .None
+}
+
+/// The option being typed, in autocomplete: its name and the text so far.
+pub fn Context.focused(c: Context) -> (str, str) {
+    for o in c.options {
+        if o.focused { return (o.name.clone(), std.json.decode<str>(o.value) catch { std.json.Bad { .. } => o.value.clone() }) }
+    }
+    ("", "")
+}
+
+/// The user a user command was used on.
+pub fn Context.target_user(c: Context) -> Option<User> {
+    if c.interaction.data.target_id is .Some(id) { c.interaction.data.resolved.users.lookup("$id") } else { .None }
+}
+/// The message a message command was used on.
+pub fn Context.target_message(c: Context) -> Option<Message> {
+    if c.interaction.data.target_id is .Some(id) { c.interaction.data.resolved.messages.lookup("$id") } else { .None }
+}
+
+priv fn callback(mut c: Context, kind: u8, data: str, files: Vec<File>) needs { Rest } fails { Error } {
+    if c.answer != .Waiting { fail .Invalid { why: "this interaction already has its answer" } }
+    let body = if data.is_empty() { "{\"type\":$kind}" } else { "{\"type\":$kind,\"data\":$data}" }
+    bloodycord.api.run(RestRequest {
+        method: http.Method.Post
+        path: "/interactions/${c.interaction.id}/${c.interaction.token}/callback"
+        body
+        files: files.clone()
+        authorized: false
+    })?
+}
+
+priv fn hook(c: Context) -> str { "/webhooks/${c.interaction.application_id}/${c.interaction.token}" }
+
+/// Answers with text. Call it as often as you like: the first call answers the command, or fills
+/// in a deferred reply, and later ones send follow-ups.
+pub fn Context.reply(mut c: Context, text: str) needs { Rest } fails { Error } { c.respond(NewMessage.text(text))? }
+
+/// Answers with text only the person can see.
+pub fn Context.whisper(mut c: Context, text: str) needs { Rest } fails { Error } { c.respond(NewMessage.text(text).ephemeral())? }
+
+/// Answers with an embed.
+pub fn Context.reply_embed(mut c: Context, move embed: Embed) needs { Rest } fails { Error } { c.respond(NewMessage.embed(embed))? }
+
+/// Answers with a full message, by the same rules as `reply`.
+pub fn Context.respond(mut c: Context, message: NewMessage) needs { Rest } fails { Error } {
+    match c.answer {
+        .Waiting => callback(mut c, 4, bloodycord.internal.message_body(message), message.files)?
+        .Deferred => { let _ = c.edit_reply(message)? }
+        .Sent => { let _ = c.follow_up(message)? }
+    }
+    c.answer = .Sent
+}
+
+/// Shows "thinking..." and gives you 15 minutes to `reply`. Whether the reply is private is
+/// settled here.
+pub fn Context.defer_reply(mut c: Context, ephemeral: bool = false) needs { Rest } fails { Error } {
+    callback(mut c, 5, if ephemeral { "{\"flags\":64}" } else { "" }, [])?
+    c.answer = .Deferred
+}
+
+/// Buttons and selects: accepts the press without changing anything yet.
+pub fn Context.defer_update(mut c: Context) needs { Rest } fails { Error } {
+    callback(mut c, 6, "", [])?
+    c.answer = .Sent
+}
+
+/// Buttons and selects: changes the message they are on.
+pub fn Context.update(mut c: Context, message: NewMessage) needs { Rest } fails { Error } {
+    if c.answer == .Waiting {
+        callback(mut c, 7, bloodycord.internal.message_body(message), message.files)?
+        c.answer = .Sent
+        return
+    }
+    let _ = c.edit_reply(message)?
+}
+
+/// Opens a form. `inputs` are `Component.labeled` inputs. The answers arrive in `Events.on_modal`.
+pub fn Context.show_modal(mut c: Context, custom_id: str, title: str, inputs: Vec<Component>) needs { Rest } fails { Error } {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("custom_id", custom_id)
+        o.field_str("title", title)
+        o.field("components", inputs)
+    }
+    callback(mut c, 9, w.finish(), [])?
+    c.answer = .Sent
+}
+
+/// Autocomplete: offers up to 25 choices.
+pub fn Context.suggest(mut c: Context, choices: Vec<Choice>) needs { Rest } fails { Error } {
+    let w = std.json.Writer.new()
+    w.object { mut o => o.field("choices", choices) }
+    callback(mut c, 8, w.finish(), [])?
+    c.answer = .Sent
+}
+
+/// Changes the answer already sent.
+pub fn Context.edit_reply(mut c: Context, message: NewMessage) -> Message needs { Rest } fails { Error } {
+    bloodycord.internal.send_message<Message>(http.Method.Patch, "${hook(c)}/messages/@original", message, false)?
+}
+pub fn Context.delete_reply(mut c: Context) needs { Rest } fails { Error } {
+    bloodycord.api.run(RestRequest { method: http.Method.Delete, path: "${hook(c)}/messages/@original", authorized: false })?
+}
+/// Sends another message after the answer.
+pub fn Context.follow_up(mut c: Context, message: NewMessage) -> Message needs { Rest } fails { Error } {
+    bloodycord.internal.send_message<Message>(http.Method.Post, "${hook(c)}?wait=true", message, false)?
+}
+/// The answer as a message, for its ID.
+pub fn Context.get_reply(c: Context) -> Message needs { Rest } fails { Error } {
+    bloodycord.api.fetch<Message>(RestRequest { path: "${hook(c)}/messages/@original", authorized: false })?
+}

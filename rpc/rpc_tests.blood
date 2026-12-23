@@ -1,0 +1,193 @@
+/// Offline tests against a fake Discord that answers the way the real app does.
+namespace bloodycord.rpc
+
+struct FakeState { heard: FrameReader, reply: std.bytes.Bytes, log: Vec<str>, hung_up: bool }
+
+fn open_fake() -> std.sync.Mutex<FakeState> {
+    std.sync.Mutex.new(FakeState { heard: FrameReader.new(), reply: std.bytes.Bytes.new(), log: [], hung_up: false })
+}
+
+fn close_fake(move m: std.sync.Mutex<FakeState>) { let _ = m.into_inner() }
+
+fn hear(mut s: FakeState, bytes: [u8]) {
+    s.heard.feed(bytes)
+    let .Some(f) = s.heard.next() ?? .None else { return }
+    s.log.push(f.json.clone())
+    if f.op is .Handshake {
+        if f.json.contains("\"bad\"") {
+            s.reply.push_bytes(encode_frame(.Close, "{\"code\":4000,\"message\":\"Invalid Client ID\"}").view_of())
+            s.hung_up = true
+            return
+        }
+        s.reply.push_bytes(encode_frame(.Frame, READY).view_of())
+        return
+    }
+    let m = std.json.decode<Command>(f.json) ?? Command { cmd: "BAD", args: "{}", evt: .None, nonce: "?" }
+    // An unrelated event first, so matching by nonce is exercised.
+    s.reply.push_bytes(encode_frame(.Frame, "{\"cmd\":\"DISPATCH\",\"data\":{\"secret\":\"s\"},\"evt\":\"ACTIVITY_JOIN\",\"nonce\":null}").view_of())
+    let refuse = m.args.contains("refuse me")
+    let evt = if refuse { "\"ERROR\"" } else { "null" }
+    let data = if refuse { "{\"code\":4000,\"message\":\"child \\\"activity\\\" fails\"}" } else { m.args.clone() }
+    s.reply.push_bytes(encode_frame(.Frame, "{\"cmd\":\"${m.cmd}\",\"data\":$data,\"evt\":$evt,\"nonce\":\"${m.nonce}\"}").view_of())
+}
+
+/// Hands out a few bytes at a time, as a slow socket would.
+fn speak(mut s: FakeState, mut into: std.bytes.Bytes) -> Option<u64> {
+    let n = std.num.min(s.reply.len(), 7)
+    if n == 0 { return if s.hung_up { .Some(0) } else { .None } }
+    into.push_bytes(s.reply.view_of()[0..n])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(s.reply.view_of()[n..s.reply.len()])
+    s.reply = move rest
+    .Some(n)
+}
+
+layer FakeDiscord: Pipe {
+    let state: std.sync.Mutex<FakeState> = open_fake()
+    defer close_fake(move state)
+    fn open(path: str) -> PipeEnd fails { std.sys.IoError } {
+        if path == "/nowhere" { fail std.sys.io(.NotFound, path) }
+        PipeEnd.fake()
+    }
+    fn write(p: PipeEnd, bytes: [u8]) { state.with { mut s => hear(mut s, bytes) } }
+    fn read(p: PipeEnd, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> { state.with { mut s => speak(mut s, mut into) } }
+    fn close(move p: PipeEnd) { PipeEnd.drop_fake(move p) }
+    fn pid() -> u64 { 42 }
+}
+
+layer NoDiscord: Pipe {
+    fn open(path: str) -> PipeEnd fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn write(p: PipeEnd, bytes: [u8]) {}
+    fn read(p: PipeEnd, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> { .None }
+    fn close(move p: PipeEnd) { PipeEnd.drop_fake(move p) }
+    fn pid() -> u64 { 42 }
+}
+
+const READY: str = "{\"cmd\":\"DISPATCH\",\"data\":{\"v\":1,\"config\":{\"cdn_host\":\"cdn.discordapp.com\"},\"user\":{\"id\":\"1\",\"username\":\"nelly\",\"global_name\":\"Nelly\",\"avatar\":null}},\"evt\":\"READY\",\"nonce\":null}";
+
+test "frames survive being split and joined" {
+    let r = FrameReader.new()
+    let bytes = encode_frame(.Frame, "{\"a\":\"é\"}")
+    bytes.push_bytes(encode_frame(.Ping, "").view_of())
+    for i in 0..bytes.len() { r.feed(bytes.view_of()[i..i + 1]) }
+    assert r.next()? == .Some(Frame { op: .Frame, json: "{\"a\":\"é\"}" })
+    assert r.next()? == .Some(Frame { op: .Ping, json: "" })
+    assert r.next()? == .None
+}
+
+test "the header is little-endian opcode then length" {
+    let b = encode_frame(.Close, "hey")
+    let expected: Vec<u8> = [2, 0, 0, 0, 3, 0, 0, 0, 104, 101, 121]
+    assert b.view_of() == expected.view_of()
+}
+
+test "an absurd length is an error, not a long wait" {
+    let r = FrameReader.new()
+    let bad: Vec<u8> = [1, 0, 0, 0, 255, 255, 255, 255]
+    r.feed(bad.view_of())
+    let got = try r.next()
+    assert got.is_err()
+}
+
+test "connecting skips dead paths and reads who is signed in" {
+    provide { FakeDiscord, std.sys.Clock.Fixed } {
+        let c = connect_in(["/nowhere", "/discord-ipc-1"], "123")?
+        defer c.close()
+        let name = match c.user.clone() {
+            .Some(u) => u.display_name()
+            .None => "nobody"
+        }
+        assert name == "Nelly"
+    }
+}
+
+test "a bad client id says why" {
+    provide { FakeDiscord, std.sys.Clock.Fixed } {
+        let why = try { connect_in(["/nowhere", "/discord-ipc-1"], "bad")?.close(); "connected" } catch { e => std.text.show(e) }
+        assert why == "Discord closed the connection: Invalid Client ID (code 4000)"
+    }
+}
+
+test "no Discord app is its own error" {
+    provide { NoDiscord, std.sys.Clock.Fixed } {
+        let why = try { connect_in(["/nowhere", "/discord-ipc-1"], "123")?.close(); "connected" } catch { e => std.text.show(e) }
+        assert why == "no running Discord app was found"
+    }
+}
+
+test "replies are matched by nonce and events are kept" {
+    provide { FakeDiscord, std.sys.Clock.Fixed } {
+        let c = connect_in(["/nowhere", "/discord-ipc-1"], "123")?
+        defer c.close()
+        assert c.call("GET_GUILDS", "{\"x\":1}")? == "{\"x\":1}"
+        let m = c.next_event(std.time.millis(0))? ?? Message { cmd: "nothing" }
+        assert m.evt == .Some("ACTIVITY_JOIN")
+        assert m.data == "{\"secret\":\"s\"}"
+        assert c.next_event(std.time.millis(0))? == .None
+    }
+}
+
+test "Discord's refusals come back as errors" {
+    provide { FakeDiscord, std.sys.Clock.Fixed } {
+        let c = connect_in(["/nowhere", "/discord-ipc-1"], "123")?
+        defer c.close()
+        let why = try { c.set_activity(Activity.new().with_details("refuse me"))?; "sent" } catch { e => std.text.show(e) }
+        assert why == "Discord refused: child \"activity\" fails (code 4000)"
+    }
+}
+
+test "activity JSON leaves out what is not set" {
+    let a = Activity.new().with_kind(.Listening).with_details("A song").with_start(1000).with_party("p", 1, 4).with_button("Open", "https://example.com")
+    assert activity_args_json(7, .Some(a)) == "{\"pid\":7,\"activity\":{\"type\":2,\"details\":\"A song\",\"timestamps\":{\"start\":1000},\"party\":{\"id\":\"p\",\"size\":[1,4]},\"buttons\":[{\"label\":\"Open\",\"url\":\"https://example.com\"}],\"instance\":false}}"
+    assert activity_args_json(7, .None) == "{\"pid\":7,\"activity\":null}"
+}
+
+test "commands carry evt only when subscribing" {
+    assert command_json("GET_GUILDS", "{}", "1") == "{\"cmd\":\"GET_GUILDS\",\"args\":{},\"nonce\":\"1\"}"
+    assert command_json("SUBSCRIBE", "{}", "2", .Some("ACTIVITY_JOIN")) == "{\"cmd\":\"SUBSCRIBE\",\"args\":{},\"evt\":\"ACTIVITY_JOIN\",\"nonce\":\"2\"}"
+}
+
+test "problems are caught before sending" {
+    let a = Activity.new().with_details("x").with_state_url("ftp://x").with_button("", "https://a.b").with_span(5, 5)
+    let expected: Vec<str> = [
+        "Details must be 2 to 128 characters",
+        "State link must start with https:// or http://",
+        "The end time must be after the start time",
+        "Button labels must be 1 to 32 characters",
+    ]
+    assert a.problems() == expected
+    assert Activity.new().with_details("Fine").problems().is_empty()
+}
+
+test "sockets are looked for in Flatpak and Snap folders too" {
+    let p = unix_places(["/run/user/1000", "/run/user/1000/"])
+    assert p.len() == 40
+    assert p[0] == "/run/user/1000/discord-ipc-0"
+    assert p[10] == "/run/user/1000/app/com.discordapp.Discord/discord-ipc-0"
+    assert windows_places()[3] == "\\\\.\\pipe\\discord-ipc-3"
+}
+
+/// Plays Discord's part on the other end, then hangs up. Says what each side saw.
+fn trade_frames(mut c: Client, move theirs: std.os.Fd) -> Vec<str> needs { Pipe, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move theirs)
+    let seen: Vec<str> = []
+    if c.next_frame(std.time.millis(5))?.is_none() { seen.push("silence") }
+    c.send(.Frame, "{}")?
+    let rx = std.bytes.Bytes.new()
+    seen.push("${std.sys.Net.recv_upto(theirs, mut rx, 100)?} bytes")
+    std.sys.Net.send(theirs, encode_frame(.Pong, "hi").view_of())?
+    if c.next_frame(std.time.millis(500))? is .Some(f) { seen.push(f.json.clone()) }
+    seen
+}
+
+test "the real socket code sends, waits and notices a hang-up" {
+    provide { std.sys.Host, Host } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        let c = Client { pipe: .Socket { fd: move ours }, reader: FrameReader.new(), sent: 0, held: [], user: .None }
+        defer c.close()
+        let expected: Vec<str> = ["silence", "10 bytes", "hi"]
+        assert trade_frames(mut c, move theirs)? == expected
+        let after = try c.next_frame(std.time.millis(500))
+        assert after == .Err(.Closed { code: 0, message: "it hung up" })
+    }
+}

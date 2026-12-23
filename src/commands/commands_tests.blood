@@ -1,0 +1,152 @@
+namespace bloodycord.command_tests
+
+@derive(bloodycord.Commands)
+service Fun {
+    /// Replies with pong
+    fn ping(mut ctx: bloodycord.Context) fails { bloodycord.Error }
+
+    /// Repeats something
+    @bloodycord.command(name: "say", guild_only: true, cooldown: 5)
+    @bloodycord.options(text: "What to say", times: "How often", mood: "In what voice")
+    @bloodycord.choices(mood: "calm | loud")
+    @bloodycord.limits(times: "1..3", text: "..200")
+    fn repeat_text(mut ctx: bloodycord.Context, times: Option<i64>, text: str, mood: Option<str>) fails { bloodycord.Error }
+}
+
+@derive(bloodycord.Commands)
+service Admin {
+    /// Removes someone
+    @bloodycord.command(group: "admin", permissions: "KICK_MEMBERS", bot_permissions: "KICK_MEMBERS")
+    fn kick(mut ctx: bloodycord.Context, who: bloodycord.Member) fails { bloodycord.Error }
+    /// Lists the roles
+    @bloodycord.command(group: "admin roles", permissions: "KICK_MEMBERS | MANAGE_ROLES")
+    fn list(mut ctx: bloodycord.Context) fails { bloodycord.Error }
+    @bloodycord.command(name: "Report", kind: "message")
+    fn report(mut ctx: bloodycord.Context) fails { bloodycord.Error }
+}
+
+layer Fun.Live: Fun needs { bloodycord.Rest } {
+    fn ping(mut ctx: bloodycord.Context) fails { bloodycord.Error } { ctx.reply("pong")? }
+    fn repeat_text(mut ctx: bloodycord.Context, times: Option<i64>, text: str, mood: Option<str>) fails { bloodycord.Error } {
+        for _i in 0..times ?? 1 { ctx.reply("$text (${mood ?? "plain"})")? }
+    }
+}
+layer Admin.Live: Admin needs { bloodycord.Rest } {
+    fn kick(mut ctx: bloodycord.Context, who: bloodycord.Member) fails { bloodycord.Error } { ctx.whisper("kicked ${who.display_name()}")? }
+    fn list(mut ctx: bloodycord.Context) fails { bloodycord.Error } { ctx.reply("roles")? }
+    fn report(mut ctx: bloodycord.Context) fails { bloodycord.Error } {
+        let .Some(m) = ctx.target_message() else { return }
+        ctx.reply("reported ${m.content}")?
+    }
+}
+
+/// Middleware: refuses a command by name, else passes it on.
+layer NoPing: bloodycord.CommandSet needs { bloodycord.CommandSet } {
+    fn specs() -> Vec<bloodycord.CommandSpec> { bloodycord.CommandSet.specs() }
+    fn dispatch(mut ctx: bloodycord.Context) -> bool fails { bloodycord.Error } {
+        if ctx.command == "ping" { fail .Invalid { why: "no ping today" } }
+        bloodycord.CommandSet.dispatch(mut ctx)?
+    }
+}
+
+/// A `Rest` that answers everything with a message and keeps what it was asked.
+service Sent { fn all() -> Vec<bloodycord.RestRequest> }
+priv fn open_sent() -> std.sync.Mutex<Vec<bloodycord.RestRequest>> { std.sync.Mutex.new([]) }
+priv fn close_sent(move m: std.sync.Mutex<Vec<bloodycord.RestRequest>>) { let _ = std.sync.Mutex.into_inner(move m) }
+layer FakeRest: bloodycord.Rest, Sent {
+    let log: std.sync.Mutex<Vec<bloodycord.RestRequest>> = open_sent()
+    defer close_sent(move log)
+    fn call(req: bloodycord.RestRequest) -> bloodycord.RestResponse fails { bloodycord.Error } {
+        log.with { mut l => l.push(req.clone()) }
+        bloodycord.RestResponse { status: 200, body: "{\"id\":\"1\"}" }
+    }
+    fn all() -> Vec<bloodycord.RestRequest> { log.with { mut l => l.clone() } }
+}
+
+fn press(data: str) -> bloodycord.Context fails { bloodycord.Error } {
+    bloodycord.Context.of(bloodycord.internal.decode<bloodycord.Interaction>("test", "{\"id\":\"10\",\"application_id\":\"20\",\"type\":2,\"token\":\"tok\",\"data\":$data}")?)
+}
+
+test "the derive describes every command for Discord" {
+    provide { FakeRest, bloodycord.CommandSet.None, Fun.Live, Fun.Set, Admin.Live, Admin.Set } {
+        let specs = bloodycord.CommandSet.specs()
+        assert specs.len() == 5
+        assert bloodycord.check_specs(specs) == []
+        let say = specs[1].clone()
+        assert say.name == "say" && say.guild_only && say.cooldown == 5
+        assert say.options[2].choices == ["calm", "loud"]
+        assert say.options[0].min == .Some(1) && say.options[0].max == .Some(3) && !say.options[0].required
+        assert say.options[1].min is .None && say.options[1].max == .Some(200) && say.options[1].required
+        let text = bloodycord.commands_json(specs)
+        assert text == "[{\"type\":1,\"name\":\"ping\",\"description\":\"Replies with pong\"},{\"type\":1,\"name\":\"say\",\"description\":\"Repeats something\",\"contexts\":[0],\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"What to say\",\"required\":true,\"max_length\":200},{\"type\":4,\"name\":\"times\",\"description\":\"How often\",\"min_value\":1,\"max_value\":3},{\"type\":3,\"name\":\"mood\",\"description\":\"In what voice\",\"choices\":[{\"name\":\"calm\",\"value\":\"calm\"},{\"name\":\"loud\",\"value\":\"loud\"}]}]},{\"type\":1,\"name\":\"admin\",\"description\":\"admin commands\",\"default_member_permissions\":\"2\",\"options\":[{\"type\":1,\"name\":\"kick\",\"description\":\"Removes someone\",\"options\":[{\"type\":6,\"name\":\"who\",\"description\":\"who\",\"required\":true}]},{\"type\":2,\"name\":\"roles\",\"description\":\"roles commands\",\"options\":[{\"type\":1,\"name\":\"list\",\"description\":\"Lists the roles\"}]}]},{\"type\":3,\"name\":\"Report\"}]"
+    }
+}
+
+test "dispatch reads typed options and replies, then follows up" {
+    provide { FakeRest, bloodycord.CommandSet.None, Fun.Live, Fun.Set, Admin.Live, Admin.Set } {
+        let ctx = press("{\"name\":\"say\",\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"hi \\\"you\\\"\"},{\"name\":\"times\",\"type\":4,\"value\":2}]}")?
+        assert bloodycord.CommandSet.dispatch(mut ctx)?
+        let sent = Sent.all()
+        assert sent.len() == 2
+        assert sent[0].path == "/interactions/10/tok/callback" && !sent[0].authorized
+        assert sent[0].body == "{\"type\":4,\"data\":{\"content\":\"hi \\\"you\\\" (plain)\"}}"
+        assert sent[1].path == "/webhooks/20/tok?wait=true"
+        assert ctx.answer == .Sent
+    }
+}
+
+test "subcommands and resolved members reach their handler" {
+    provide { FakeRest, bloodycord.CommandSet.None, Fun.Live, Fun.Set, Admin.Live, Admin.Set } {
+        let ctx = press("{\"name\":\"admin\",\"options\":[{\"name\":\"kick\",\"type\":1,\"options\":[{\"name\":\"who\",\"type\":6,\"value\":\"7\"}]}],\"resolved\":{\"users\":{\"7\":{\"id\":\"7\",\"username\":\"ada\"}},\"members\":{\"7\":{\"nick\":null,\"roles\":[]}}}}")?
+        assert ctx.command == "admin kick"
+        assert bloodycord.CommandSet.dispatch(mut ctx)?
+        assert Sent.all()[0].body == "{\"type\":4,\"data\":{\"content\":\"kicked ada\",\"flags\":64}}"
+        let list = press("{\"name\":\"admin\",\"options\":[{\"name\":\"roles\",\"type\":2,\"options\":[{\"name\":\"list\",\"type\":1}]}]}")?
+        assert list.command == "admin roles list" && bloodycord.CommandSet.dispatch(mut list)?
+    }
+}
+
+test "right-click commands, unknown names and missing options" {
+    provide { FakeRest, bloodycord.CommandSet.None, Fun.Live, Fun.Set, Admin.Live, Admin.Set } {
+        let report = press("{\"name\":\"Report\",\"type\":3,\"target_id\":\"4\",\"resolved\":{\"messages\":{\"4\":{\"id\":\"4\",\"content\":\"rude\"}}}}")?
+        assert bloodycord.CommandSet.dispatch(mut report)?
+        assert Sent.all()[0].body == "{\"type\":4,\"data\":{\"content\":\"reported rude\"}}"
+        let nope = press("{\"name\":\"nope\"}")?
+        assert !bloodycord.CommandSet.dispatch(mut nope)?
+        let bare = press("{\"name\":\"say\"}")?
+        assert (try bloodycord.CommandSet.dispatch(mut bare)).err() == .Some(bloodycord.Error.Invalid { why: "option `text` is missing" })
+    }
+}
+
+test "a layer over the commands is middleware" {
+    provide { FakeRest, bloodycord.CommandSet.None, Fun.Live, Fun.Set, NoPing } {
+        let ping = press("{\"name\":\"ping\"}")?
+        assert (try bloodycord.CommandSet.dispatch(mut ping)) is .Err(_)
+        let say = press("{\"name\":\"say\",\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"ok\"}]}")?
+        assert bloodycord.CommandSet.dispatch(mut say)?
+    }
+}
+
+test "deferring first turns reply into an edit" {
+    provide { FakeRest } {
+        let ctx = press("{\"name\":\"slow\"}")?
+        ctx.defer_reply(true)?
+        ctx.reply("done")?
+        let sent = Sent.all()
+        assert sent[0].body == "{\"type\":5,\"data\":{\"flags\":64}}"
+        assert sent[1].method == http.Method.Patch && sent[1].path == "/webhooks/20/tok/messages/@original"
+        assert (try ctx.defer_reply()) is .Err(_)
+    }
+}
+
+test "modal inputs are found inside labels" {
+    let ctx = press("{\"custom_id\":\"m\",\"components\":[{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"name\",\"value\":\"Ada\"}},{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"old\",\"value\":\"x\"}]}]}")?
+    assert ctx.field("name") == "Ada" && ctx.field("old") == "x" && ctx.field("none") == ""
+}
+
+test "specs Discord would refuse are reported" {
+    let a = bloodycord.CommandSpec { name: "a" }
+    let sub = bloodycord.CommandSpec { name: "a b" }
+    let found = bloodycord.check_specs([a.clone(), a.clone(), sub])
+    assert found == ["two commands are called `a`", "`a` cannot be both a command and a group", "`a` cannot be both a command and a group"]
+}

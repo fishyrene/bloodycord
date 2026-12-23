@@ -1,0 +1,439 @@
+/// Typed REST calls, grouped the way Discord's documentation groups them. Every call needs
+/// `bloodycord.Rest`. A `reason` is shown in the guild's audit log.
+namespace bloodycord.internal
+
+/// `path` with the non-empty `params` as its query.
+pub fn query(path: str, params: Vec<(str, str)>) -> str {
+    let out = path.clone()
+    let mark = "?"
+    for (key, value) in params {
+        if value.is_empty() { continue }
+        out.push("$mark$key=")
+        std.url.encode_component(mut out, value)
+        mark = "&"
+    }
+    out
+}
+
+/// An ID as a query value, `""` when there is none.
+pub fn id_text(id: Option<bloodycord.Snowflake>) -> str { if id is .Some(value) { "$value" } else { "" } }
+
+/// An emoji as the reaction routes want it: `👍` or `name:id`, percent-encoded.
+pub fn emoji_path(emoji: bloodycord.Emoji) -> str {
+    let raw = emoji.name.clone() ?? ""
+    if emoji.id is .Some(id) { raw.push(":$id") }
+    let out = ""
+    std.url.encode_component(mut out, raw)
+    out
+}
+
+/// Sends a message body, with its files if it has any.
+pub fn send_message<T: std.Json>(method: http.Method, path: str, message: bloodycord.NewMessage, authorized: bool) -> T
+    needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.fetch<T>(bloodycord.RestRequest {
+        method
+        path: path.clone()
+        body: bloodycord.internal.message_body(message)
+        files: message.files.clone()
+        authorized
+    })?
+}
+
+/// Messages and channels.
+namespace bloodycord.channels
+
+/// Changes to a channel, or the settings of a new one. What stays `.None` is left alone.
+@derive(std.Json, std.Eq)
+pub struct ChannelEdit {
+    @std.Json(omit_empty) pub name: Option<str> = .None,
+    @std.Json(rename: "type", omit_empty) pub kind: Option<u8> = .None,
+    @std.Json(omit_empty) pub topic: Option<str> = .None,
+    @std.Json(omit_empty) pub position: Option<i64> = .None,
+    @std.Json(omit_empty) pub nsfw: Option<bool> = .None,
+    @std.Json(omit_empty) pub rate_limit_per_user: Option<u64> = .None,
+    @std.Json(omit_empty) pub bitrate: Option<u64> = .None,
+    @std.Json(omit_empty) pub user_limit: Option<u64> = .None,
+    @std.Json(omit_empty) pub parent_id: Option<bloodycord.Snowflake> = .None,
+    @std.Json(omit_empty) pub permission_overwrites: Option<Vec<bloodycord.Overwrite>> = .None,
+    @std.Json(omit_empty) pub archived: Option<bool> = .None,
+    @std.Json(omit_empty) pub locked: Option<bool> = .None,
+    @std.Json(omit_empty) pub applied_tags: Option<Vec<bloodycord.Snowflake>> = .None,
+}
+
+@derive(std.Json)
+priv struct NewThread { name: str, @std.Json(rename: "type", omit_empty) kind: Option<u8> = .None, auto_archive_duration: u64 = 1440 }
+@derive(std.Json)
+priv struct BulkDelete { messages: Vec<bloodycord.Snowflake> }
+@derive(std.Json)
+priv struct NewInvite { max_age: u64, max_uses: u64, temporary: bool = false, unique: bool = true }
+
+pub fn get(channel: bloodycord.Snowflake) -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/channels/$channel")?
+}
+pub fn edit(channel: bloodycord.Snowflake, changes: ChannelEdit, reason: str = "") -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/channels/$channel", std.json.encode(changes), reason)?
+}
+/// Deletes a channel, or closes a DM.
+pub fn delete(channel: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$channel", reason)?
+}
+
+/// Sends plain text.
+pub fn say(channel: bloodycord.Snowflake, text: str) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    send(channel, bloodycord.NewMessage.text(text))?
+}
+/// Sends a message.
+pub fn send(channel: bloodycord.Snowflake, message: bloodycord.NewMessage) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Post, "/channels/$channel/messages", message, true)?
+}
+/// Answers `message` in its channel, as a Discord reply.
+pub fn reply(message: bloodycord.Message, text: str) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    send(message.channel_id, bloodycord.NewMessage.text(text).reply_to(message.id))?
+}
+pub fn get_message(channel: bloodycord.Snowflake, message: bloodycord.Snowflake) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/channels/$channel/messages/$message")?
+}
+/// Up to 100 messages, newest first. `before` pages back through older ones.
+pub fn history(channel: bloodycord.Snowflake, limit: u64 = 50, before: Option<bloodycord.Snowflake> = .None) -> Vec<bloodycord.Message> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get(bloodycord.internal.query("/channels/$channel/messages", [("limit", "$limit"), ("before", bloodycord.internal.id_text(before))]))?
+}
+pub fn edit_message(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, changes: bloodycord.NewMessage) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Patch, "/channels/$channel/messages/$message", changes, true)?
+}
+pub fn delete_message(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$channel/messages/$message", reason)?
+}
+/// Deletes 2 to 100 messages at once. None may be older than two weeks.
+pub fn delete_messages(channel: bloodycord.Snowflake, messages: Vec<bloodycord.Snowflake>, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.run(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/channels/$channel/messages/bulk-delete"
+        body: std.json.encode(BulkDelete { messages: messages.clone() }), reason: reason.clone()
+    })?
+}
+/// Publishes an announcement to the channels that follow this one.
+pub fn crosspost(channel: bloodycord.Snowflake, message: bloodycord.Snowflake) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/channels/$channel/messages/$message/crosspost", "")?
+}
+/// Shows "is typing" for ten seconds or until the bot sends something.
+pub fn typing(channel: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.run(bloodycord.RestRequest { method: http.Method.Post, path: "/channels/$channel/typing" })?
+}
+
+pub fn react(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, emoji: bloodycord.Emoji) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/channels/$channel/messages/$message/reactions/${bloodycord.internal.emoji_path(emoji)}/@me")?
+}
+/// Removes the bot's own reaction, or `user`'s.
+pub fn unreact(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, emoji: bloodycord.Emoji, user: Option<bloodycord.Snowflake> = .None) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let who = if user is .Some(id) { "$id" } else { "@me" }
+    bloodycord.api.delete("/channels/$channel/messages/$message/reactions/${bloodycord.internal.emoji_path(emoji)}/$who")?
+}
+/// The users who reacted with `emoji`.
+pub fn reactions(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, emoji: bloodycord.Emoji, limit: u64 = 25) -> Vec<bloodycord.User> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/channels/$channel/messages/$message/reactions/${bloodycord.internal.emoji_path(emoji)}?limit=$limit")?
+}
+pub fn clear_reactions(channel: bloodycord.Snowflake, message: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$channel/messages/$message/reactions")?
+}
+
+pub fn pin(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/channels/$channel/messages/pins/$message", "", reason)?
+}
+pub fn unpin(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$channel/messages/pins/$message", reason)?
+}
+
+/// Sets what one role or member may do here.
+pub fn set_overwrite(channel: bloodycord.Snowflake, overwrite: bloodycord.Overwrite, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/channels/$channel/permissions/${overwrite.id}", std.json.encode(overwrite), reason)?
+}
+pub fn delete_overwrite(channel: bloodycord.Snowflake, target: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$channel/permissions/$target", reason)?
+}
+
+/// Starts a public thread under `message`.
+pub fn start_thread(channel: bloodycord.Snowflake, message: bloodycord.Snowflake, name: str) -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/channels/$channel/messages/$message/threads", std.json.encode(NewThread { name: name.clone() }))?
+}
+/// Starts a thread that hangs off no message. `kind` is `CHANNEL_PUBLIC_THREAD` or `CHANNEL_PRIVATE_THREAD`.
+pub fn create_thread(channel: bloodycord.Snowflake, name: str, kind: u8) -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/channels/$channel/threads", std.json.encode(NewThread { name: name.clone(), kind: .Some(kind) }))?
+}
+/// Starts a post in a forum or media channel.
+pub fn create_post(channel: bloodycord.Snowflake, title: str, message: bloodycord.NewMessage, tags: Vec<bloodycord.Snowflake> = []) -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("name", title)
+        if !tags.is_empty() { o.field("applied_tags", tags) }
+        try { o.field_raw("message", bloodycord.internal.message_body(message))? } catch { std.json.Bad { .. } => o.field_null("message") }
+    }
+    bloodycord.api.fetch<bloodycord.Channel>(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/channels/$channel/threads", body: w.finish(), files: message.files.clone()
+    })?
+}
+pub fn join_thread(thread: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/channels/$thread/thread-members/@me")?
+}
+pub fn leave_thread(thread: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/channels/$thread/thread-members/@me")?
+}
+pub fn add_to_thread(thread: bloodycord.Snowflake, user: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/channels/$thread/thread-members/$user")?
+}
+
+/// Makes an invite that lasts `max_age_seconds` and `max_uses` uses. `0` means no limit.
+pub fn create_invite(channel: bloodycord.Snowflake, max_age_seconds: u64 = 86_400, max_uses: u64 = 0, reason: str = "") -> bloodycord.Invite needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.fetch<bloodycord.Invite>(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/channels/$channel/invites"
+        body: std.json.encode(NewInvite { max_age: max_age_seconds, max_uses }), reason: reason.clone()
+    })?
+}
+pub fn invites(channel: bloodycord.Snowflake) -> Vec<bloodycord.Invite> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/channels/$channel/invites")?
+}
+/// Ends a poll the bot sent.
+pub fn end_poll(channel: bloodycord.Snowflake, message: bloodycord.Snowflake) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/channels/$channel/polls/$message/expire", "")?
+}
+
+/// Guilds, and their members, roles, bans, emoji and events.
+namespace bloodycord.guilds
+
+/// Changes to a role, or the settings of a new one.
+@derive(std.Json, std.Eq)
+pub struct RoleEdit {
+    @std.Json(omit_empty) pub name: Option<str> = .None,
+    @std.Json(omit_empty) pub permissions: Option<bloodycord.Permissions> = .None,
+    @std.Json(omit_empty) pub color: Option<u32> = .None,
+    @std.Json(omit_empty) pub hoist: Option<bool> = .None,
+    @std.Json(omit_empty) pub mentionable: Option<bool> = .None,
+    @std.Json(omit_empty) pub unicode_emoji: Option<str> = .None,
+}
+
+/// Changes to a member. Moving someone to a voice channel sets `channel_id`.
+@derive(std.Json, std.Eq)
+pub struct MemberEdit {
+    @std.Json(omit_empty) pub nick: Option<str> = .None,
+    @std.Json(omit_empty) pub roles: Option<Vec<bloodycord.Snowflake>> = .None,
+    @std.Json(omit_empty) pub mute: Option<bool> = .None,
+    @std.Json(omit_empty) pub deaf: Option<bool> = .None,
+    @std.Json(omit_empty) pub channel_id: Option<bloodycord.Snowflake> = .None,
+}
+
+/// Changes to a guild. What stays `.None` is left alone.
+@derive(std.Json, std.Eq)
+pub struct GuildEdit {
+    @std.Json(omit_empty) pub name: Option<str> = .None,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub verification_level: Option<u8> = .None,
+    @std.Json(omit_empty) pub system_channel_id: Option<bloodycord.Snowflake> = .None,
+    @std.Json(omit_empty) pub rules_channel_id: Option<bloodycord.Snowflake> = .None,
+    @std.Json(omit_empty) pub afk_channel_id: Option<bloodycord.Snowflake> = .None,
+    @std.Json(omit_empty) pub afk_timeout: Option<u64> = .None,
+    @std.Json(omit_empty) pub preferred_locale: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct NewBan { delete_message_seconds: u64 }
+@derive(std.Json)
+priv struct NewEmoji { name: str, image: str, roles: Vec<bloodycord.Snowflake> = [] }
+
+/// The guild. `with_counts` fills in `approximate_member_count`.
+pub fn get(guild: bloodycord.Snowflake, with_counts: bool = false) -> bloodycord.Guild needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild?with_counts=$with_counts")?
+}
+pub fn edit(guild: bloodycord.Snowflake, changes: GuildEdit, reason: str = "") -> bloodycord.Guild needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/guilds/$guild", std.json.encode(changes), reason)?
+}
+pub fn channels(guild: bloodycord.Snowflake) -> Vec<bloodycord.Channel> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/channels")?
+}
+pub fn create_channel(guild: bloodycord.Snowflake, settings: bloodycord.channels.ChannelEdit, reason: str = "") -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.fetch<bloodycord.Channel>(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/guilds/$guild/channels", body: std.json.encode(settings), reason: reason.clone()
+    })?
+}
+
+pub fn member(guild: bloodycord.Snowflake, user: bloodycord.Snowflake) -> bloodycord.Member needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/members/$user")?
+}
+/// Up to 1000 members with IDs after `after`. Needs the server members intent.
+pub fn members(guild: bloodycord.Snowflake, limit: u64 = 100, after: Option<bloodycord.Snowflake> = .None) -> Vec<bloodycord.Member> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get(bloodycord.internal.query("/guilds/$guild/members", [("limit", "$limit"), ("after", bloodycord.internal.id_text(after))]))?
+}
+/// Members whose username or nickname starts with `text`.
+pub fn search_members(guild: bloodycord.Snowflake, text: str, limit: u64 = 25) -> Vec<bloodycord.Member> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get(bloodycord.internal.query("/guilds/$guild/members/search", [("query", text.clone()), ("limit", "$limit")]))?
+}
+pub fn edit_member(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, changes: MemberEdit, reason: str = "") -> bloodycord.Member needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/guilds/$guild/members/$user", std.json.encode(changes), reason)?
+}
+/// Stops a member from talking until `until`, an ISO 8601 time at most 28 days away.
+pub fn timeout(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, until: str, reason: str = "") -> bloodycord.Member needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/guilds/$guild/members/$user", "{\"communication_disabled_until\":${std.json.encode(until.clone())}}", reason)?
+}
+/// Lifts a timeout early.
+pub fn end_timeout(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, reason: str = "") -> bloodycord.Member needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/guilds/$guild/members/$user", "{\"communication_disabled_until\":null}", reason)?
+}
+pub fn kick(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/guilds/$guild/members/$user", reason)?
+}
+pub fn add_role(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, role: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/guilds/$guild/members/$user/roles/$role", "", reason)?
+}
+pub fn remove_role(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, role: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/guilds/$guild/members/$user/roles/$role", reason)?
+}
+
+pub fn bans(guild: bloodycord.Snowflake, limit: u64 = 100) -> Vec<bloodycord.Ban> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/bans?limit=$limit")?
+}
+/// Bans a user and deletes what they wrote in the last `delete_message_seconds`, up to a week.
+pub fn ban(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, delete_message_seconds: u64 = 0, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.put("/guilds/$guild/bans/$user", std.json.encode(NewBan { delete_message_seconds }), reason)?
+}
+pub fn unban(guild: bloodycord.Snowflake, user: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/guilds/$guild/bans/$user", reason)?
+}
+
+pub fn roles(guild: bloodycord.Snowflake) -> Vec<bloodycord.Role> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/roles")?
+}
+pub fn create_role(guild: bloodycord.Snowflake, settings: RoleEdit, reason: str = "") -> bloodycord.Role needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.fetch<bloodycord.Role>(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/guilds/$guild/roles", body: std.json.encode(settings), reason: reason.clone()
+    })?
+}
+pub fn edit_role(guild: bloodycord.Snowflake, role: bloodycord.Snowflake, changes: RoleEdit, reason: str = "") -> bloodycord.Role needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.patch("/guilds/$guild/roles/$role", std.json.encode(changes), reason)?
+}
+pub fn delete_role(guild: bloodycord.Snowflake, role: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/guilds/$guild/roles/$role", reason)?
+}
+
+pub fn emojis(guild: bloodycord.Snowflake) -> Vec<bloodycord.Emoji> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/emojis")?
+}
+/// Adds an emoji. `image` is a data URI such as `data:image/png;base64,...`, at most 256 KiB.
+pub fn create_emoji(guild: bloodycord.Snowflake, name: str, image: str, reason: str = "") -> bloodycord.Emoji needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.fetch<bloodycord.Emoji>(bloodycord.RestRequest {
+        method: http.Method.Post, path: "/guilds/$guild/emojis"
+        body: std.json.encode(NewEmoji { name: name.clone(), image: image.clone() }), reason: reason.clone()
+    })?
+}
+pub fn delete_emoji(guild: bloodycord.Snowflake, emoji: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/guilds/$guild/emojis/$emoji", reason)?
+}
+pub fn invites(guild: bloodycord.Snowflake) -> Vec<bloodycord.Invite> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/invites")?
+}
+pub fn webhooks(guild: bloodycord.Snowflake) -> Vec<bloodycord.Webhook> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/webhooks")?
+}
+pub fn scheduled_events(guild: bloodycord.Snowflake) -> Vec<bloodycord.ScheduledEvent> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/scheduled-events?with_user_count=true")?
+}
+/// Recent audit log entries, as JSON: their shape depends on the action.
+pub fn audit_log(guild: bloodycord.Snowflake, limit: u64 = 50) -> std.json.Value needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/guilds/$guild/audit-logs?limit=$limit")?
+}
+
+/// Users, DMs and the bot's own account.
+namespace bloodycord.users
+
+@derive(std.Json)
+priv struct NewDm { recipient_id: bloodycord.Snowflake }
+
+/// The bot's own user.
+pub fn me() -> bloodycord.User needs { bloodycord.Rest } fails { bloodycord.Error } { bloodycord.api.get("/users/@me")? }
+pub fn get(user: bloodycord.Snowflake) -> bloodycord.User needs { bloodycord.Rest } fails { bloodycord.Error } { bloodycord.api.get("/users/$user")? }
+/// The guilds the bot is in, with only their basic fields.
+pub fn my_guilds(limit: u64 = 200, after: Option<bloodycord.Snowflake> = .None) -> Vec<bloodycord.Guild> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get(bloodycord.internal.query("/users/@me/guilds", [("limit", "$limit"), ("after", bloodycord.internal.id_text(after))]))?
+}
+pub fn leave_guild(guild: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/users/@me/guilds/$guild")?
+}
+/// The DM channel with `user`, opened if there is none.
+pub fn open_dm(user: bloodycord.Snowflake) -> bloodycord.Channel needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/users/@me/channels", std.json.encode(NewDm { recipient_id: user }))?
+}
+/// Sends `user` a direct message.
+pub fn send_dm(user: bloodycord.Snowflake, message: bloodycord.NewMessage) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let channel = open_dm(user)?
+    bloodycord.channels.send(channel.id, message)?
+}
+
+/// Webhooks: posting to a channel without a bot user.
+namespace bloodycord.webhooks
+
+@derive(std.Json)
+priv struct NewWebhook { name: str }
+
+pub fn create(channel: bloodycord.Snowflake, name: str) -> bloodycord.Webhook needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.post("/channels/$channel/webhooks", std.json.encode(NewWebhook { name: name.clone() }))?
+}
+pub fn in_channel(channel: bloodycord.Snowflake) -> Vec<bloodycord.Webhook> needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/channels/$channel/webhooks")?
+}
+/// Posts through a webhook and returns the message. `id` and `token` are in the webhook's address.
+pub fn send(id: bloodycord.Snowflake, token: str, message: bloodycord.NewMessage, thread: Option<bloodycord.Snowflake> = .None) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let path = bloodycord.internal.query("/webhooks/$id/$token", [("wait", "true"), ("thread_id", bloodycord.internal.id_text(thread))])
+    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Post, path, message, false)?
+}
+pub fn edit_message(id: bloodycord.Snowflake, token: str, message: bloodycord.Snowflake, changes: bloodycord.NewMessage) -> bloodycord.Message needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.internal.send_message<bloodycord.Message>(http.Method.Patch, "/webhooks/$id/$token/messages/$message", changes, false)?
+}
+pub fn delete_message(id: bloodycord.Snowflake, token: str, message: bloodycord.Snowflake) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.run(bloodycord.RestRequest { method: http.Method.Delete, path: "/webhooks/$id/$token/messages/$message", authorized: false })?
+}
+pub fn delete(id: bloodycord.Snowflake, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/webhooks/$id", reason)?
+}
+
+/// The bot's application, its commands, and the gateway's address.
+namespace bloodycord.applications
+
+/// The application behind the bot.
+@derive(std.Json, std.Eq)
+pub struct Application {
+    pub id: bloodycord.Snowflake,
+    pub name: str = "",
+    pub description: str = "",
+    pub owner: Option<bloodycord.User> = .None,
+    pub bot_public: Option<bool> = .None,
+    pub flags: Option<u64> = .None,
+    pub approximate_guild_count: Option<u64> = .None,
+}
+
+/// Where the gateway is, and how many shards Discord suggests.
+@derive(std.Json, std.Eq)
+pub struct GatewayInfo { pub url: str, pub shards: u64 = 1, pub session_start_limit: StartLimit = StartLimit {} }
+
+/// How many times the bot may identify before `reset_after` milliseconds pass.
+@derive(std.Json, std.Eq, Copy)
+pub struct StartLimit { pub total: u64 = 1000, pub remaining: u64 = 1000, pub reset_after: u64 = 0, pub max_concurrency: u64 = 1 }
+
+pub fn me() -> Application needs { bloodycord.Rest } fails { bloodycord.Error } { bloodycord.api.get("/applications/@me")? }
+pub fn gateway() -> GatewayInfo needs { bloodycord.Rest } fails { bloodycord.Error } { bloodycord.api.get("/gateway/bot")? }
+
+/// Replaces every global command, or one guild's when `guild` is set, with `commands_json`.
+/// Commands that are missing from it are deleted.
+pub fn put_commands(app: bloodycord.Snowflake, commands_json: str, guild: Option<bloodycord.Snowflake> = .None) needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let place = if guild is .Some(id) { "guilds/$id/commands" } else { "commands" }
+    bloodycord.api.put("/applications/$app/$place", commands_json)?
+}
+/// The registered commands, as Discord stores them.
+pub fn commands(app: bloodycord.Snowflake, guild: Option<bloodycord.Snowflake> = .None) -> std.json.Value needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let place = if guild is .Some(id) { "guilds/$id/commands" } else { "commands" }
+    bloodycord.api.get("/applications/$app/$place")?
+}
+
+namespace bloodycord.invites
+
+pub fn get(code: str) -> bloodycord.Invite needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.get("/invites/$code?with_counts=true")?
+}
+pub fn delete(code: str, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    bloodycord.api.delete("/invites/$code", reason)?
+}

@@ -1,0 +1,36 @@
+/// Rich Presence over the Discord app's local socket.
+namespace bloodycord.rpc
+
+/// Why an RPC call failed.
+@derive(std.Eq)
+pub enum Error {
+    /// No Discord app is listening on this computer.
+    NotRunning,
+    /// Discord refused. `code` is Discord's own: `4000` is a bad payload or client ID.
+    Refused { code: i64, message: str },
+    /// Discord closed the connection.
+    Closed { code: i64, message: str },
+    /// The socket failed.
+    Transport { detail: str },
+    /// Discord sent something that does not have the expected shape, so its protocol may have
+    /// changed.
+    Decode { what: str, detail: str },
+    /// Discord did not answer in time.
+    TimedOut { waiting_for: str },
+    /// The call was wrong before anything was sent.
+    Invalid { why: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotRunning => s.push("no running Discord app was found")
+            .Refused { code, message } => s.push("Discord refused: $message (code $code)")
+            .Closed { code, message } => s.push("Discord closed the connection: $message (code $code)")
+            .Transport { detail } => s.push("the connection to Discord failed: $detail")
+            .Decode { what, detail } => s.push("unexpected $what: $detail")
+            .TimedOut { waiting_for } => s.push("Discord did not send $waiting_for in time")
+            .Invalid { why } => s.push(why)
+        }
+    }
+}

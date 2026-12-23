@@ -1,0 +1,79 @@
+/// Interactions as Discord sends them: slash commands, button presses, modals and autocomplete.
+namespace bloodycord
+
+pub const INTERACTION_PING: u8 = 1
+pub const INTERACTION_COMMAND: u8 = 2
+pub const INTERACTION_COMPONENT: u8 = 3
+pub const INTERACTION_AUTOCOMPLETE: u8 = 4
+pub const INTERACTION_MODAL: u8 = 5
+
+pub const OPTION_SUBCOMMAND: u8 = 1
+pub const OPTION_GROUP: u8 = 2
+pub const OPTION_STRING: u8 = 3
+pub const OPTION_INTEGER: u8 = 4
+pub const OPTION_BOOLEAN: u8 = 5
+pub const OPTION_USER: u8 = 6
+pub const OPTION_CHANNEL: u8 = 7
+pub const OPTION_ROLE: u8 = 8
+pub const OPTION_MENTIONABLE: u8 = 9
+pub const OPTION_NUMBER: u8 = 10
+pub const OPTION_ATTACHMENT: u8 = 11
+
+/// One option someone filled in, or a subcommand holding more of them.
+@derive(std.Json)
+pub struct InteractionOption {
+    pub name: str,
+    @std.Json(rename: "type") pub kind: u8,
+    /// The value as JSON: a string, number or bool.
+    @std.Json(raw) pub value: str = "null",
+    pub options: Vec<InteractionOption> = [],
+    /// Autocomplete only: whether this is the option being typed.
+    pub focused: bool = false,
+}
+
+/// The things an interaction's IDs refer to, keyed by ID.
+@derive(std.Json)
+pub struct Resolved {
+    pub users: Map<str, User> = Map.new(),
+    pub members: Map<str, Member> = Map.new(),
+    pub roles: Map<str, Role> = Map.new(),
+    pub channels: Map<str, Channel> = Map.new(),
+    pub messages: Map<str, Message> = Map.new(),
+    pub attachments: Map<str, Attachment> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct InteractionData {
+    pub id: Option<Snowflake> = .None,
+    pub name: str = "",
+    @std.Json(rename: "type") pub kind: u8 = 1,
+    pub resolved: Resolved = Resolved {},
+    pub options: Vec<InteractionOption> = [],
+    /// The user or message a context-menu command was used on.
+    pub target_id: Option<Snowflake> = .None,
+    pub custom_id: str = "",
+    pub component_type: u8 = 0,
+    pub values: Vec<str> = [],
+    /// Modal only: the inputs with what was typed.
+    pub components: Vec<Component> = [],
+}
+
+@derive(std.Json)
+pub struct Interaction {
+    pub id: Snowflake,
+    pub application_id: Snowflake,
+    @std.Json(rename: "type") pub kind: u8,
+    pub token: str,
+    pub data: InteractionData = InteractionData {},
+    pub guild_id: Option<Snowflake> = .None,
+    pub channel_id: Option<Snowflake> = .None,
+    pub channel: Option<Channel> = .None,
+    /// Set in guilds; `user` is set in DMs.
+    pub member: Option<Member> = .None,
+    pub user: Option<User> = .None,
+    /// Component presses only: the message with the button or select.
+    pub message: Option<Message> = .None,
+    pub app_permissions: Permissions = Permissions {},
+    pub locale: Option<str> = .None,
+    pub guild_locale: Option<str> = .None,
+}

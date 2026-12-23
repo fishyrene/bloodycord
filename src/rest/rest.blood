@@ -1,0 +1,263 @@
+/// The REST client: `Rest` sends one request, and the layers under it add the token, wait out
+/// rate limits and retry. The typed calls (`bloodycord.channels.send` and the rest) build on it.
+namespace bloodycord
+
+/// Holds the bot token that requests are made with.
+pub service Auth {
+    /// The token, without the `Bot ` prefix. Fails before `login`.
+    fn token() -> str fails { Error }
+    fn set_token(token: str)
+}
+
+pub layer Auth.Live: Auth {
+    let kept: std.sync.Mutex<str> = open_token()
+    defer close_token(move kept)
+    fn token() -> str fails { Error } {
+        let token = read_token(kept)
+        if token.is_empty() { fail .Invalid { why: "log in first: call `bloodycord.login`, or set DISCORD_TOKEN" } }
+        token
+    }
+    fn set_token(token: str) { write_token(kept, token) }
+}
+
+priv fn open_token() -> std.sync.Mutex<str> { std.sync.Mutex.new("") }
+priv fn read_token(m: std.sync.Mutex<str>) -> str { m.with { mut t => t.clone() } }
+priv fn write_token(m: std.sync.Mutex<str>, token: str) { m.with { mut t => t = token.trim() } }
+priv fn close_token(move m: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Makes later requests as the bot with this token.
+pub fn login(token: str) needs { Auth } { Auth.set_token(token) }
+
+/// Makes later requests as the bot whose token is in `DISCORD_TOKEN`.
+pub fn login_from_env() needs { Auth, std.sys.Env } fails { Error } {
+    let token = std.sys.Env.var("DISCORD_TOKEN") ?? ""
+    if token.trim().is_empty() { fail .Invalid { why: "set DISCORD_TOKEN to your bot token" } }
+    login(token)
+}
+
+/// One API request. `path` starts after `/api/v10`, as in `/channels/123/messages`.
+@derive(std.Eq)
+pub struct RestRequest {
+    pub method: http.Method = http.Method.Get,
+    pub path: str,
+    /// The JSON body, or `""` for none.
+    pub body: str = "",
+    /// Files sent beside the body as multipart form data.
+    pub files: Vec<File> = [],
+    /// Shown in the guild's audit log.
+    pub reason: str = "",
+    /// Whether to send the bot token. Webhook and interaction routes carry their own.
+    pub authorized: bool = true,
+}
+
+/// A successful answer. `body` is JSON, or `""` when Discord sends none.
+@derive(std.Eq)
+pub struct RestResponse { pub status: u16, pub body: str }
+
+/// Sends requests to Discord's REST API.
+pub service Rest {
+    fn call(req: RestRequest) -> RestResponse fails { Error }
+}
+
+/// How `Rest.With` talks to Discord.
+@derive(std.Eq)
+pub struct RestConfig {
+    pub base_url: str = "https://discord.com/api/v10",
+    /// Discord asks for `DiscordBot (your project's address, its version)`.
+    pub user_agent: str = "DiscordBot (https://discord.com/developers/docs, 1.0)",
+    /// Tries after the first, for rate limits, network failures and Discord's own errors.
+    pub max_retries: u64 = 4,
+    /// A longer rate limit than this fails with `Error.RateLimited` instead of waiting.
+    pub max_wait_ms: u64 = 60_000,
+    pub timeout_ms: u64 = 30_000,
+}
+
+priv fn default_config() -> RestConfig { RestConfig {} }
+priv fn open_limits() -> std.sync.Mutex<Limits> { std.sync.Mutex.new(new_limits()) }
+priv fn close_limits(move limits: std.sync.Mutex<Limits>) { let _ = std.sync.Mutex.into_inner(move limits) }
+
+/// `Rest.With` using the defaults.
+pub layer Rest.Live: Rest needs { http.Client, std.sys.Clock, Auth } {
+    let config: RestConfig = default_config()
+    let limits: std.sync.Mutex<Limits> = open_limits()
+    defer close_limits(move limits)
+    fn call(req: RestRequest) -> RestResponse fails { Error } { rest_call(config, limits, req)? }
+}
+
+/// The REST client over `http.Client`, with rate limits and retries.
+pub layer Rest.With(move settings: RestConfig): Rest needs { http.Client, std.sys.Clock, Auth } {
+    let config: RestConfig = move settings
+    let limits: std.sync.Mutex<Limits> = open_limits()
+    defer close_limits(move limits)
+    fn call(req: RestRequest) -> RestResponse fails { Error } { rest_call(config, limits, req)? }
+}
+
+@derive(std.Json)
+priv struct ApiError {
+    code: i64 = 0,
+    message: str = "",
+    @std.Json(raw) errors: str = "null",
+    retry_after: f64 = 0.0,
+    global: bool = false,
+}
+
+priv fn seconds_to_ns(seconds: f64) -> u64 {
+    if seconds <= 0.0 { 0 } else { (seconds * 1_000_000_000.0).to_u64() }
+}
+
+priv fn header_seconds(r: http.ClientResponse, name: str) -> u64 {
+    seconds_to_ns(std.num.parse_f64(r.header(name) ?? "") catch { std.Malformed { .. } => 0.0 })
+}
+
+priv fn header_count(r: http.ClientResponse, name: str) -> u64 {
+    std.num.parse_u64(r.header(name) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// Whether sending the request twice does no harm.
+priv fn is_repeatable(method: http.Method) -> bool {
+    match method {
+        .Post | .Patch => false
+        _ => true
+    }
+}
+
+/// Adds a header without ever quoting its value in the error: it may be the token.
+priv fn put_header(move r: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    r.with_header(name, value) catch { _ => fail .Invalid { why: "the $name header cannot hold that value" } }
+}
+
+priv fn build_request(config: RestConfig, req: RestRequest, now: u64) -> http.ClientRequest needs { Auth } fails { Error } {
+    if !req.path.starts_with("/") { fail .Invalid { why: "an API path starts with `/`: `${req.path}`" } }
+    let out = http.ClientRequest.new(req.method, "${config.base_url}${req.path}")
+    out = out.with_timeout(http.ClientTimeout { total_ms: config.timeout_ms })
+    out = put_header(out, "User-Agent", config.user_agent)?
+    if req.authorized { out = put_header(out, "Authorization", "Bot ${Auth.token()?}")? }
+    if !req.reason.is_empty() {
+        let reason = ""
+        std.url.encode_component(mut reason, req.reason)
+        out = put_header(out, "X-Audit-Log-Reason", reason)?
+    }
+    if !req.files.is_empty() {
+        let boundary = "form-$now-${req.files.len()}"
+        out = put_header(out, "Content-Type", "multipart/form-data; boundary=$boundary")?
+        out = out.with_bytes_body(multipart(boundary, req.body, req.files))
+    } else if !req.body.is_empty() {
+        out = out.with_json_body(req.body)
+    }
+    out
+}
+
+/// `body` and `files` as multipart form data, the way Discord's upload routes read them.
+priv fn multipart(boundary: str, body: str, files: Vec<File>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n")
+    out.push_str(if body.is_empty() { "{}" } else { body })
+    out.push_str("\r\n")
+    for i in 0..files.len() {
+        let name = files[i].name.replace("\"", "%22").replace("\r", "").replace("\n", "")
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        out.push_bytes(files[i].data)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    out.into_vec()
+}
+
+/// Waits until `key` has a free slot, or fails when that is too long.
+priv fn wait_for_slot(config: RestConfig, limits: std.sync.Mutex<Limits>, key: RouteKey, authorized: bool) needs { std.sys.Clock } fails { Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        let wait = limits.with { mut l => limits_take(mut l, key, now, authorized) }
+        if wait == 0 { return }
+        if wait / 1_000_000 > config.max_wait_ms { fail .RateLimited { retry_after_ms: wait / 1_000_000, global: false } }
+        std.sys.Clock.sleep(std.time.nanos(wait))
+    }
+}
+
+priv fn rest_call(config: RestConfig, limits: std.sync.Mutex<Limits>, req: RestRequest) -> RestResponse
+    needs { http.Client, std.sys.Clock, Auth } fails { Error } {
+    let key = route_key(std.text.show(req.method), req.path)
+    let tries: u64 = 0
+    loop {
+        wait_for_slot(config, limits, key, req.authorized)?
+        let out = build_request(config, req, std.sys.Clock.now())?
+        let sent = try http.Client.execute(out)
+        tries += 1
+        match sent {
+            .Err(e) => {
+                // A POST may have arrived before the connection broke, so it is not sent again.
+                if tries > config.max_retries || !is_repeatable(req.method) || !e.is_retryable() {
+                    fail .Transport { detail: e.describe() }
+                }
+                back_off(tries)
+            }
+            .Ok(r) => {
+                let now = std.sys.Clock.now()
+                let news = LimitNews {
+                    bucket: r.header("X-RateLimit-Bucket") ?? ""
+                    limit: header_count(r, "X-RateLimit-Limit")
+                    remaining: header_count(r, "X-RateLimit-Remaining")
+                    reset_after_ns: header_seconds(r, "X-RateLimit-Reset-After")
+                }
+                limits.with { mut l => limits_learn(mut l, key, now, news) }
+                let body = r.text() catch { e => fail .Decode { what: "response text", detail: e.describe() } }
+                if r.is_ok() { return RestResponse { status: r.status, body } }
+                let problem = std.json.decode<ApiError>(body) catch { std.json.Bad { .. } => ApiError { message: "no details" } }
+                if r.status == 429 {
+                    let wait = std.num.max(seconds_to_ns(problem.retry_after), header_seconds(r, "Retry-After"))
+                    if tries > config.max_retries || wait / 1_000_000 > config.max_wait_ms {
+                        fail .RateLimited { retry_after_ms: wait / 1_000_000, global: problem.global }
+                    }
+                    let _ = limits.with { mut l => limits_block(mut l, key, now, std.num.max(wait, 50_000_000), problem.global) }
+                } else if r.status >= 500 && tries <= config.max_retries && is_repeatable(req.method) {
+                    back_off(tries)
+                } else {
+                    fail .Api {
+                        status: r.status
+                        code: problem.code
+                        message: problem.message.clone()
+                        detail: if problem.errors == "null" { "" } else { problem.errors.clone() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Half a second, doubling with each try up to eight.
+priv fn back_off(tries: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(500_000_000 << std.num.min(tries - 1, 4)))
+}
+
+/// Raw requests, for routes this library has no typed call for yet.
+namespace bloodycord.api
+
+/// Sends `req` and reads its answer as `T`.
+pub fn fetch<T: std.Json>(req: bloodycord.RestRequest) -> T needs { bloodycord.Rest } fails { bloodycord.Error } {
+    let r = bloodycord.Rest.call(req)?
+    bloodycord.internal.decode<T>("answer to ${req.path}", r.body)?
+}
+
+/// Sends `req` and ignores what comes back.
+pub fn run(req: bloodycord.RestRequest) needs { bloodycord.Rest } fails { bloodycord.Error } { let _ = bloodycord.Rest.call(req)? }
+
+pub fn get<T: std.Json>(path: str) -> T needs { bloodycord.Rest } fails { bloodycord.Error } {
+    fetch<T>(bloodycord.RestRequest { path: path.clone() })?
+}
+
+/// `body` is JSON text; `std.json.encode` writes it from a value.
+pub fn post<T: std.Json>(path: str, body: str) -> T needs { bloodycord.Rest } fails { bloodycord.Error } {
+    fetch<T>(bloodycord.RestRequest { method: http.Method.Post, path: path.clone(), body: body.clone() })?
+}
+
+pub fn patch<T: std.Json>(path: str, body: str, reason: str = "") -> T needs { bloodycord.Rest } fails { bloodycord.Error } {
+    fetch<T>(bloodycord.RestRequest { method: http.Method.Patch, path: path.clone(), body: body.clone(), reason: reason.clone() })?
+}
+
+pub fn put(path: str, body: str = "", reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    run(bloodycord.RestRequest { method: http.Method.Put, path: path.clone(), body: body.clone(), reason: reason.clone() })?
+}
+
+pub fn delete(path: str, reason: str = "") needs { bloodycord.Rest } fails { bloodycord.Error } {
+    run(bloodycord.RestRequest { method: http.Method.Delete, path: path.clone(), reason: reason.clone() })?
+}

@@ -1,0 +1,187 @@
+/// The connection itself. For Rich Presence:
+///
+/// ```blood
+/// let discord = bloodycord.rpc.connect("your application id")?
+/// defer discord.close()
+/// discord.set_activity(bloodycord.rpc.Activity.new().with_details("In the menu"))?
+/// ```
+namespace bloodycord.rpc
+
+/// How long `connect` and `call` wait for Discord.
+pub const ANSWER_WITHIN: std.time.Duration = std.time.Duration { ns: 10_000_000_000 };
+
+/// A connection to the Discord app. The activity goes away when it closes.
+pub linear struct Client {
+    priv pipe: PipeEnd,
+    priv reader: FrameReader,
+    priv sent: u64,
+    /// Events that arrived while `call` was waiting for its reply.
+    priv held: Vec<Message>,
+    /// Who is signed in. Empty until `READY`.
+    pub user: Option<User>,
+}
+
+/// Finds the Discord app, introduces `client_id` and waits until Discord is ready.
+pub fn connect(client_id: str) -> Client needs { Pipe, std.sys.Clock, std.sys.Env } fails { Error } {
+    connect_in(find_places(), client_id)?
+}
+
+/// `connect` for a forked task: the main thread calls `find_places()` and hands over the result.
+pub fn connect_in(places: Vec<str>, client_id: str) -> Client needs { Pipe, std.sys.Clock } fails { Error } {
+    let c = open(places)?
+    let user = greet(mut c, client_id) catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+    c.user = .Some(move user)
+    c
+}
+
+/// Finds the Discord app without introducing itself. The next step is a `Handshake` frame, so
+/// this is for tools that work with raw frames. Everyone else wants `connect`.
+pub fn open(places: Vec<str>) -> Client needs { Pipe } fails { Error } {
+    let trouble: Option<str> = .None
+    for path in places {
+        let opened = try Pipe.open(path)
+        match move opened {
+            .Ok(pipe) => return Client { pipe: move pipe, reader: FrameReader.new(), sent: 0, held: [], user: .None }
+            .Err(e) => if !is_absent(e) && trouble.is_none() { trouble = .Some(std.text.show(e)) }
+        }
+    }
+    if trouble is .Some(detail) { fail .Transport { detail: detail.clone() } }
+    fail .NotRunning
+}
+
+/// Whether `e` only means that no Discord app uses that path. A crashed app leaves its socket
+/// file behind, which refuses connections.
+priv fn is_absent(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound | .NotDir => true
+        .Other { code } => code == std.os.ECONNREFUSED
+        _ => false
+    }
+}
+
+priv fn greet(mut c: Client, client_id: str) -> User needs { Pipe, std.sys.Clock } fails { Error } {
+    c.send(.Handshake, handshake_json(client_id))?
+    let end = std.sys.Clock.now() + ANSWER_WITHIN.ns.to_u64()
+    loop {
+        let m = c.wait_message(end, "READY")?
+        if m.evt == .Some("READY") { return read_ready(m.data)? }
+        if m.evt == .Some("ERROR") { fail refused(m.data) }
+        c.held.push(move m)
+    }
+}
+
+priv fn refused(data: str) -> Error {
+    let r = read_refusal(data)
+    .Refused { code: r.code, message: r.message.clone() }
+}
+
+/// Shows `a` on the signed-in user's profile. Discord allows about 5 changes in 20 seconds.
+pub fn Client.set_activity(mut c: Client, a: Activity) needs { Pipe, std.sys.Clock } fails { Error } {
+    let problems = a.problems()
+    if !problems.is_empty() { fail .Invalid { why: std.text.join(problems, "; ") } }
+    let _ = c.call("SET_ACTIVITY", activity_args_json(Pipe.pid(), .Some(a.clone())))?
+}
+
+pub fn Client.clear_activity(mut c: Client) needs { Pipe, std.sys.Clock } fails { Error } {
+    let _ = c.call("SET_ACTIVITY", activity_args_json(Pipe.pid(), .None))?
+}
+
+/// Asks Discord to send `evt` from now on, such as `ACTIVITY_JOIN`. Read them with `next_event`.
+pub fn Client.subscribe(mut c: Client, evt: str, args: str = "{}") needs { Pipe, std.sys.Clock } fails { Error } {
+    let _ = c.request("SUBSCRIBE", args, .Some(evt.clone()))?
+}
+
+pub fn Client.unsubscribe(mut c: Client, evt: str, args: str = "{}") needs { Pipe, std.sys.Clock } fails { Error } {
+    let _ = c.request("UNSUBSCRIBE", args, .Some(evt.clone()))?
+}
+
+/// Runs any RPC command with JSON `args` and gives back the JSON `data` of its reply.
+pub fn Client.call(mut c: Client, cmd: str, args: str) -> str needs { Pipe, std.sys.Clock } fails { Error } {
+    c.request(cmd, args, .None)?
+}
+
+priv fn Client.request(mut c: Client, cmd: str, args: str, evt: Option<str>) -> str needs { Pipe, std.sys.Clock } fails { Error } {
+    let nonce = c.next_nonce()
+    c.send(.Frame, command_json(cmd, args, nonce, evt))?
+    let end = std.sys.Clock.now() + ANSWER_WITHIN.ns.to_u64()
+    loop {
+        let m = c.wait_message(end, "its answer to $cmd")?
+        if m.nonce != .Some(nonce.clone()) {
+            c.held.push(move m)
+            continue
+        }
+        if m.evt == .Some("ERROR") { fail refused(m.data) }
+        return m.data.clone()
+    }
+}
+
+/// A nonce this connection has not used yet.
+pub fn Client.next_nonce(mut c: Client) -> str {
+    c.sent += 1
+    "${c.sent}"
+}
+
+/// The next event, or `.None` if none comes within `wait`.
+pub fn Client.next_event(mut c: Client, wait: std.time.Duration) -> Option<Message> needs { Pipe, std.sys.Clock } fails { Error } {
+    if !c.held.is_empty() { return (try c.held.remove(0)).ok() }
+    let end = std.sys.Clock.now() + wait.ns.to_u64()
+    c.message_before(end)?
+}
+
+/// Sends one raw frame.
+pub fn Client.send(c: Client, op: Op, json: str) needs { Pipe } fails { Error } {
+    let bytes = encode_frame(op, json)
+    Pipe.write(c.pipe, bytes.view_of()) catch { e => fail .Transport { detail: std.text.show(e) } }
+}
+
+/// The next raw frame, or `.None` if none is complete within `wait`. Answers pings itself, and
+/// returns them too.
+pub fn Client.next_frame(mut c: Client, wait: std.time.Duration) -> Option<Frame> needs { Pipe, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + wait.ns.to_u64()
+    loop {
+        if c.reader.next()? is .Some(f) {
+            if f.op is .Ping { c.send(.Pong, f.json)? }
+            return .Some(Frame { op: f.op, json: f.json.clone() })
+        }
+        let now = std.sys.Clock.now()
+        let left = if end > now { end - now } else { 0 }
+        let rx = std.bytes.Bytes.new()
+        let got = Pipe.read(c.pipe, mut rx, left) catch { e => fail .Transport { detail: std.text.show(e) } }
+        match got {
+            .None => return .None
+            .Some(0) => fail .Closed { code: 0, message: "it hung up" }
+            .Some(_) => c.reader.feed(rx.view_of())
+        }
+    }
+}
+
+priv fn Client.message_before(mut c: Client, end: u64) -> Option<Message> needs { Pipe, std.sys.Clock } fails { Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if end > now { end - now } else { 0 }
+        let .Some(f) = c.next_frame(std.time.nanos(left))? else { return .None }
+        match f.op {
+            .Frame => return .Some(read_message(f.json)?)
+            .Close => {
+                let r = read_refusal(f.json)
+                fail .Closed { code: r.code, message: r.message.clone() }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Client.wait_message(mut c: Client, end: u64, waiting_for: str) -> Message needs { Pipe, std.sys.Clock } fails { Error } {
+    let .Some(m) = c.message_before(end)? else { fail .TimedOut { waiting_for: waiting_for.clone() } }
+    m
+}
+
+pub fn Client.close(move c: Client) needs { Pipe } {
+    let Client { pipe, .. } = move c
+    Pipe.close(move pipe)
+}

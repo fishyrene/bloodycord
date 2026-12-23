@@ -1,0 +1,191 @@
+/// What shows on a profile: `Activity.new()` and the `with_*` calls that fill it in.
+namespace bloodycord.rpc
+
+/// The verb Discord puts before the name.
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityKind { Playing, Listening, Watching, Competing }
+
+pub fn ActivityKind.code(k: ActivityKind) -> u64 {
+    match k {
+        .Playing => 0
+        .Listening => 2
+        .Watching => 3
+        .Competing => 5
+    }
+}
+
+/// Which line shows in the member list.
+@derive(Copy, std.Eq, std.Show)
+pub enum StatusLine { Name, State, Details }
+
+pub fn StatusLine.code(l: StatusLine) -> u64 {
+    match l {
+        .Name => 0
+        .State => 1
+        .Details => 2
+    }
+}
+
+/// Unix times in milliseconds. With only `start` Discord counts up, with both it draws a bar.
+@derive(std.Json, std.Eq)
+pub struct Timestamps {
+    @std.Json(omit_empty) pub start: Option<i64> = .None,
+    @std.Json(omit_empty) pub end: Option<i64> = .None,
+}
+
+/// Images are asset keys from the Developer Portal or `https://` addresses.
+@derive(std.Json, std.Eq)
+pub struct Assets {
+    @std.Json(omit_empty) pub large_image: str = "",
+    @std.Json(omit_empty) pub large_text: str = "",
+    @std.Json(omit_empty) pub large_url: str = "",
+    @std.Json(omit_empty) pub small_image: str = "",
+    @std.Json(omit_empty) pub small_text: str = "",
+    @std.Json(omit_empty) pub small_url: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Party { @std.Json(omit_empty) pub id: str = "", @std.Json(omit_empty) pub size: Vec<u64> = [] }
+
+@derive(std.Json, std.Eq)
+pub struct Secrets {
+    @std.Json(omit_empty) pub join: str = "",
+    @std.Json(omit_empty) pub spectate: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct LinkButton { pub label: str, pub url: str }
+
+/// One Rich Presence card.
+@derive(std.Json, std.Eq)
+pub struct Activity {
+    @std.Json(omit_empty) pub name: str = "",
+    @std.Json(rename: "type") pub kind: u64 = 0,
+    @std.Json(omit_empty) pub status_display_type: Option<u64> = .None,
+    @std.Json(omit_empty) pub details: str = "",
+    @std.Json(omit_empty) pub details_url: str = "",
+    @std.Json(omit_empty) pub state: str = "",
+    @std.Json(omit_empty) pub state_url: str = "",
+    @std.Json(omit_empty) pub timestamps: Option<Timestamps> = .None,
+    @std.Json(omit_empty) pub assets: Option<Assets> = .None,
+    @std.Json(omit_empty) pub party: Option<Party> = .None,
+    @std.Json(omit_empty) pub secrets: Option<Secrets> = .None,
+    @std.Json(omit_empty) pub buttons: Vec<LinkButton> = [],
+    pub instance: bool = false,
+}
+
+pub fn Activity.new() -> Activity { Activity {} }
+pub fn Activity.with_kind(move a: Activity, kind: ActivityKind) -> Activity { a.kind = kind.code(); a }
+/// Shows `name` instead of the application's own name.
+pub fn Activity.with_name(move a: Activity, name: str) -> Activity { a.name = name.clone(); a }
+/// The first line.
+pub fn Activity.with_details(move a: Activity, text: str) -> Activity { a.details = text.clone(); a }
+/// The second line.
+pub fn Activity.with_state(move a: Activity, text: str) -> Activity { a.state = text.clone(); a }
+/// What a click on the first line opens.
+pub fn Activity.with_details_url(move a: Activity, url: str) -> Activity { a.details_url = url.clone(); a }
+/// What a click on the second line opens.
+pub fn Activity.with_state_url(move a: Activity, url: str) -> Activity { a.state_url = url.clone(); a }
+pub fn Activity.with_status_line(move a: Activity, line: StatusLine) -> Activity {
+    a.status_display_type = .Some(line.code())
+    a
+}
+/// Counts up from `start`, in Unix milliseconds.
+pub fn Activity.with_start(move a: Activity, start: i64) -> Activity {
+    a.timestamps = .Some(Timestamps { start: .Some(start) })
+    a
+}
+/// Counts up from now.
+pub fn Activity.with_start_now(move a: Activity) -> Activity needs { std.sys.Clock } {
+    (move a).with_start(std.sys.Clock.wall().ns / 1_000_000)
+}
+/// Shows progress from `start` to `end`, in Unix milliseconds.
+pub fn Activity.with_span(move a: Activity, start: i64, end: i64) -> Activity {
+    a.timestamps = .Some(Timestamps { start: .Some(start), end: .Some(end) })
+    a
+}
+pub fn Activity.with_large_image(move a: Activity, image: str, text: str = "") -> Activity {
+    let assets = a.assets.clone() ?? Assets {}
+    assets.large_image = image.clone()
+    assets.large_text = text.clone()
+    a.assets = .Some(move assets)
+    a
+}
+/// The small round image in the corner of the large one.
+pub fn Activity.with_small_image(move a: Activity, image: str, text: str = "") -> Activity {
+    let assets = a.assets.clone() ?? Assets {}
+    assets.small_image = image.clone()
+    assets.small_text = text.clone()
+    a.assets = .Some(move assets)
+    a
+}
+/// Shows "(`size` of `max`)" after the second line.
+pub fn Activity.with_party(move a: Activity, id: str, size: u64, max: u64) -> Activity {
+    a.party = .Some(Party { id: id.clone(), size: [size, max] })
+    a
+}
+/// Lets friends ask to join. Discord hands `secret` to the one who does.
+pub fn Activity.with_join_secret(move a: Activity, secret: str) -> Activity {
+    a.secrets = .Some(Secrets { join: secret.clone() })
+    a
+}
+/// Adds a link button. Discord allows two, and shows them to everyone but the user themselves.
+pub fn Activity.with_button(move a: Activity, label: str, url: str) -> Activity {
+    a.buttons.push(LinkButton { label: label.clone(), url: url.clone() })
+    a
+}
+
+/// Everything Discord would refuse about `a`, in plain words. Empty means it can be sent.
+pub fn Activity.problems(a: Activity) -> Vec<str> {
+    let out: Vec<str> = []
+    check_text(mut out, "Details", a.details)
+    check_text(mut out, "State", a.state)
+    check_text(mut out, "Name", a.name)
+    check_url(mut out, "Details link", a.details_url)
+    check_url(mut out, "State link", a.state_url)
+    if a.assets is .Some(x) {
+        check_text(mut out, "Large image text", x.large_text)
+        check_text(mut out, "Small image text", x.small_text)
+        check_url(mut out, "Large image link", x.large_url)
+        check_url(mut out, "Small image link", x.small_url)
+    }
+    if a.timestamps is .Some(t) {
+        if t.start is .Some(start) && t.end is .Some(end) && end <= start {
+            out.push("The end time must be after the start time")
+        }
+    }
+    if a.party is .Some(p) && p.size.len() == 2 && (p.size[0] == 0 || p.size[1] < p.size[0]) {
+        out.push("Party size must be at least 1 and no more than its maximum")
+    }
+    if a.buttons.len() > 2 { out.push("Discord shows at most 2 buttons") }
+    for b in a.buttons {
+        let n = count_chars(b.label)
+        if n == 0 || n > 32 { out.push("Button labels must be 1 to 32 characters") }
+        if b.url.is_empty() { out.push("Every button needs a link") }
+        check_url(mut out, "Button link", b.url)
+    }
+    if !a.buttons.is_empty() && a.secrets.is_some() {
+        out.push("An activity can have buttons or a join secret, not both")
+    }
+    out
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn check_text(mut out: Vec<str>, what: str, text: str) {
+    if text.is_empty() { return }
+    let n = count_chars(text)
+    if n < 2 || n > 128 { out.push("$what must be 2 to 128 characters") }
+}
+
+priv fn check_url(mut out: Vec<str>, what: str, url: str) {
+    if url.is_empty() { return }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        out.push("$what must start with https:// or http://")
+    }
+    if url.len() > 512 { out.push("$what must be at most 512 characters") }
+}

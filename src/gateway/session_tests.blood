@@ -1,0 +1,126 @@
+namespace bloodycord
+
+priv fn test_session() -> Session {
+    new_session(Identity { token: "tok", intents: Intents.of(513), shard: 1, shard_count: 2, presence: "{\"status\":\"idle\"}" })
+}
+
+priv const HELLO: str = "{\"t\":null,\"s\":null,\"op\":10,\"d\":{\"heartbeat_interval\":41250,\"_trace\":[]}}"
+priv const READY: str = "{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"v\":10,\"user\":{\"id\":\"1\",\"username\":\"b\"},\"session_id\":\"sess\",\"resume_gateway_url\":\"wss://resume\",\"guilds\":[{\"id\":\"5\",\"unavailable\":true}]}}"
+
+test "hello identifies, and a later hello resumes" {
+    let s = test_session()
+    let first = session_receive(mut s, HELLO, 1_000, 500)?
+    assert first.len() == 1 && first[0] is .Send { text }
+    assert first[0] == GatewayStep.Send { text: identify_text(s.who) }
+    let p = std.json.decode<std.json.Value>(identify_text(s.who))?
+    let d = p.get("d")?
+    assert d.get("token")?.as_str() == .Some("tok") && d.get("intents")?.as_u64() == .Some(513)
+    assert d.get("shard")?.encode() == "[1,2]" && d.get("presence")?.encode() == "{\"status\":\"idle\"}"
+    let ready = session_receive(mut s, READY, 2_000, 0)?
+    assert ready.len() == 1 && s.resume_url == "wss://resume" && can_resume(s)
+    session_opened(mut s)
+    let again = session_receive(mut s, HELLO, 3_000, 0)?
+    assert again == [GatewayStep.Send { text: "{\"op\":6,\"d\":{\"token\":\"tok\",\"session_id\":\"sess\",\"seq\":1}}" }]
+}
+
+test "heartbeats carry the sequence, and a missing ack reconnects" {
+    let s = test_session()
+    assert !session_is_due(s, 1)
+    let _ = session_receive(mut s, HELLO, 0, 0)?
+    assert session_is_due(s, 1) && session_beat(mut s, 1) == "{\"op\":1,\"d\":null}"
+    let _ = session_receive(mut s, "{\"op\":11}", 9_000_001, 0)?
+    assert s.latency_ns == 9_000_000
+    let _ = session_receive(mut s, READY, 5, 0)?
+    let beat = 1 + 41_250_000_000
+    assert !session_is_due(s, beat - 1)
+    assert session_is_due(s, beat) && !s.awaiting_ack && session_beat(mut s, beat) == "{\"op\":1,\"d\":1}"
+    assert session_is_due(s, beat + 41_250_000_000) && s.awaiting_ack
+}
+
+test "an invalid session is only kept when Discord says so" {
+    let s = test_session()
+    let _ = session_receive(mut s, READY, 0, 0)?
+    assert session_receive(mut s, "{\"op\":9,\"d\":true}", 0, 0)? == [GatewayStep.Reconnect]
+    assert can_resume(s)
+    assert session_receive(mut s, "{\"op\":9,\"d\":false}", 0, 0)? == [GatewayStep.Reconnect]
+    assert !can_resume(s)
+}
+
+test "close codes decide between resuming, identifying and stopping" {
+    let s = test_session()
+    let _ = session_receive(mut s, READY, 0, 0)?
+    assert session_closed(mut s, 1006) == AfterClose.Resume
+    assert session_closed(mut s, 4000) == AfterClose.Resume
+    assert session_closed(mut s, 4004) == AfterClose.Stop { why: "Discord refused the bot token" }
+    assert session_closed(mut s, 4009) == AfterClose.Identify
+}
+
+test "opcodes and events this library does not know are harmless" {
+    let s = test_session()
+    assert session_receive(mut s, "{\"op\":99,\"d\":{\"x\":1}}", 0, 0)? == []
+    assert session_receive(mut s, "{\"op\":0,\"t\":\"NEW_THING\",\"s\":4,\"d\":{\"x\":1}}", 0, 0)? == [GatewayStep.Dispatch { name: "NEW_THING", data: "{\"x\":1}" }]
+    assert (try session_receive(mut s, "nonsense", 0, 0)) is .Err(_)
+}
+
+test "the cache follows guilds, channels and roles" {
+    provide { Cache.Live } {
+        Cache.apply("GUILD_CREATE", "{\"id\":\"5\",\"name\":\"G\",\"member_count\":2,\"channels\":[{\"id\":\"50\",\"type\":0,\"name\":\"general\"}],\"members\":[{\"roles\":[]}]}")?
+        assert Cache.guild(Snowflake.new(5)) is .Some(g) && g.channels.len() == 1 && g.members.is_empty()
+        Cache.apply("CHANNEL_UPDATE", "{\"id\":\"50\",\"type\":0,\"guild_id\":\"5\",\"name\":\"renamed\"}")?
+        assert Cache.channel(Snowflake.new(50)) is .Some(c) && c.name == .Some("renamed")
+        Cache.apply("GUILD_ROLE_CREATE", "{\"guild_id\":\"5\",\"role\":{\"id\":\"9\",\"name\":\"mod\"}}")?
+        Cache.apply("GUILD_UPDATE", "{\"id\":\"5\",\"name\":\"New name\",\"roles\":[{\"id\":\"9\",\"name\":\"mod\"}]}")?
+        assert Cache.guild(Snowflake.new(5)) is .Some(u) && u.name == "New name" && u.channels.len() == 1 && u.member_count == .Some(2)
+        Cache.apply("GUILD_MEMBER_ADD", "{\"guild_id\":\"5\",\"user\":{\"id\":\"3\"}}")?
+        assert Cache.guild(Snowflake.new(5)) is .Some(m) && m.member_count == .Some(3)
+        Cache.apply("CHANNEL_DELETE", "{\"id\":\"50\",\"type\":0,\"guild_id\":\"5\"}")?
+        assert Cache.channel(Snowflake.new(50)) is .None
+        Cache.apply("GUILD_DELETE", "{\"id\":\"5\"}")?
+        assert Cache.guild_ids() == []
+    }
+}
+
+test "the queue is per shard and presence goes to all of them" {
+    provide { Gateway.Live } {
+        Gateway.open(2)
+        gateway.set_presence(Presence.saying("hi"))
+        assert Gateway.take(0) == ["{\"op\":3,\"d\":{\"since\":null,\"activities\":[{\"name\":\"Custom Status\",\"type\":4,\"state\":\"hi\"}],\"status\":\"online\",\"afk\":false}}"]
+        assert Gateway.take(0) == [] && Gateway.take(1).len() == 1
+        gateway.set_voice(Snowflake.new(1 << 22), .None)
+        assert Gateway.take(1) == ["{\"op\":4,\"d\":{\"guild_id\":\"4194304\",\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}"]
+    }
+}
+
+test "commands are refused for the wrong person, place or pace" {
+    let ctx = Context.of(internal.decode<Interaction>("t", "{\"id\":\"1\",\"application_id\":\"2\",\"type\":2,\"token\":\"t\",\"guild_id\":\"5\",\"member\":{\"user\":{\"id\":\"7\"},\"permissions\":\"2\"},\"app_permissions\":\"0\",\"data\":{\"name\":\"x\"}}")?)
+    let spec = CommandSpec { name: "x" }
+    assert (try check_use(spec, ctx, [])) is .Ok(_)
+    assert (try check_use(CommandSpec { owner_only: true, ..spec.clone() }, ctx, [Snowflake.new(8)])) is .Err(_)
+    assert (try check_use(CommandSpec { owner_only: true, ..spec.clone() }, ctx, [Snowflake.new(7)])) is .Ok(_)
+    assert (try check_use(CommandSpec { permissions: Permissions.of(KICK_MEMBERS), ..spec.clone() }, ctx, [])) is .Ok(_)
+    assert (try check_use(CommandSpec { permissions: Permissions.of(BAN_MEMBERS), ..spec.clone() }, ctx, [])).err() == .Some(Error.Invalid { why: "You need these permissions: BAN_MEMBERS." })
+    assert (try check_use(CommandSpec { bot_permissions: Permissions.of(BAN_MEMBERS), ..spec.clone() }, ctx, [])) is .Err(_)
+    let slow = CommandSpec { cooldown: 5, ..spec.clone() }
+    let until: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new())
+    let first = try check_cooldown(slow, Snowflake.new(7), until, 0)
+    let second = try check_cooldown(slow, Snowflake.new(7), until, 2_000_000_000)
+    let other = try check_cooldown(slow, Snowflake.new(8), until, 2_000_000_000)
+    let later = try check_cooldown(slow, Snowflake.new(7), until, 5_000_000_000)
+    let _ = std.sync.Mutex.into_inner(move until)
+    assert first is .Ok(_) && other is .Ok(_) && later is .Ok(_)
+    assert second.err() == .Some(Error.Invalid { why: "Wait 4 more seconds before using this again." })
+}
+
+test "a press goes to the handler waiting for it" {
+    provide { Collector.Live } {
+        let press = internal.decode<Interaction>("t", "{\"id\":\"1\",\"application_id\":\"2\",\"type\":3,\"token\":\"t\",\"user\":{\"id\":\"7\"},\"data\":{\"custom_id\":\"yes:1\"}}")?
+        assert Collector.offer(press) == .Unwanted
+        let ticket = Collector.watch(["yes:1", "no:1"], .Some(Snowflake.new(8)))
+        assert Collector.offer(press) == .NotTheirs
+        Collector.forget(ticket)
+        let mine = Collector.watch(["yes:1"], .Some(Snowflake.new(7)))
+        assert Collector.offer(press) == .Taken && Collector.offer(press) == .Unwanted
+        assert Collector.collect(mine) is .Some(got) && got.data.custom_id == "yes:1"
+        assert Collector.collect(mine) is .None
+    }
+}

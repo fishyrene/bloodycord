@@ -1,0 +1,9 @@
+/// `bloodycord` (the bot library, at the root), `bloodycord.rpc` (Rich Presence) and the examples.
+Workspace {
+    members: [".", "rpc", "examples/pingbot", "examples/presence"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

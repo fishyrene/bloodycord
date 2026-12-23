@@ -1,0 +1,95 @@
+/// `Events`: what happens on Discord, as typed calls. Write a layer with just the ones you want;
+/// the rest do nothing.
+namespace bloodycord
+
+@derive(std.Json, std.Eq)
+pub struct MessageDelete { pub id: Snowflake, pub channel_id: Snowflake, pub guild_id: Option<Snowflake> = .None }
+@derive(std.Json, std.Eq)
+pub struct MessageDeleteBulk { pub ids: Vec<Snowflake>, pub channel_id: Snowflake, pub guild_id: Option<Snowflake> = .None }
+
+@derive(std.Json, std.Eq)
+pub struct ReactionEvent {
+    pub user_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake> = .None,
+    /// Set when a reaction is added in a guild.
+    pub member: Option<Member> = .None,
+    pub emoji: Emoji,
+}
+
+/// Someone who left, was kicked, was banned or was unbanned.
+@derive(std.Json, std.Eq)
+pub struct MemberGone { pub guild_id: Snowflake, pub user: User }
+@derive(std.Json, std.Eq)
+pub struct RoleEvent { pub guild_id: Snowflake, pub role: Role }
+@derive(std.Json, std.Eq)
+pub struct RoleGone { pub guild_id: Snowflake, pub role_id: Snowflake }
+@derive(std.Json, std.Eq)
+pub struct GuildGone {
+    pub id: Snowflake,
+    /// `true` when Discord lost the guild in an outage, not when the bot was removed.
+    pub unavailable: bool = false,
+}
+@derive(std.Json, std.Eq)
+pub struct TypingStart { pub channel_id: Snowflake, pub guild_id: Option<Snowflake> = .None, pub user_id: Snowflake, pub timestamp: u64 = 0 }
+@derive(std.Json, std.Eq)
+pub struct InviteEvent { pub channel_id: Snowflake, pub guild_id: Option<Snowflake> = .None, pub code: str, pub inviter: Option<User> = .None }
+
+/// Handlers for gateway events. Several can run at once, on different events.
+pub service Events {
+    /// A shard is connected and knows who the bot is.
+    fn on_ready(ready: Ready, shard: u64) fails { Error } {}
+    fn on_guild_join(guild: Guild) fails { Error } {}
+    fn on_guild_update(guild: Guild) fails { Error } {}
+    fn on_guild_leave(guild: GuildGone) fails { Error } {}
+    fn on_channel_create(channel: Channel) fails { Error } {}
+    fn on_channel_update(channel: Channel) fails { Error } {}
+    fn on_channel_delete(channel: Channel) fails { Error } {}
+    fn on_thread_create(thread: Channel) fails { Error } {}
+    fn on_thread_update(thread: Channel) fails { Error } {}
+    fn on_thread_delete(thread: Channel) fails { Error } {}
+    /// These three need the server members intent.
+    fn on_member_join(member: Member) fails { Error } {}
+    fn on_member_update(member: Member) fails { Error } {}
+    fn on_member_leave(gone: MemberGone) fails { Error } {}
+    fn on_ban(gone: MemberGone) fails { Error } {}
+    fn on_unban(gone: MemberGone) fails { Error } {}
+    fn on_role_create(event: RoleEvent) fails { Error } {}
+    fn on_role_update(event: RoleEvent) fails { Error } {}
+    fn on_role_delete(event: RoleGone) fails { Error } {}
+    /// A new message, the bot's own included: check `message.is_from_bot()`.
+    fn on_message(message: Message) fails { Error } {}
+    fn on_message_edit(message: Message) fails { Error } {}
+    fn on_message_delete(event: MessageDelete) fails { Error } {}
+    fn on_message_delete_bulk(event: MessageDeleteBulk) fails { Error } {}
+    fn on_reaction_add(event: ReactionEvent) fails { Error } {}
+    fn on_reaction_remove(event: ReactionEvent) fails { Error } {}
+    fn on_typing(event: TypingStart) fails { Error } {}
+    fn on_voice_state(state: VoiceState) fails { Error } {}
+    fn on_invite_create(event: InviteEvent) fails { Error } {}
+    /// A button press or select that nothing in `ctx.await_press` was waiting for.
+    fn on_component(mut ctx: Context) fails { Error } {}
+    fn on_modal(mut ctx: Context) fails { Error } {}
+    /// Choices for the option `ctx.focused()` names. Anything not starting with what was typed is
+    /// yours to leave out.
+    fn on_autocomplete(ctx: Context) -> Vec<Choice> fails { Error } { [] }
+    /// Every event, typed or not, with its data as JSON.
+    fn on_raw(name: str, data: str) fails { Error } {}
+    /// A command, button or modal handler failed. `true` means you dealt with it; otherwise the
+    /// person is told privately, by `bloodycord.apologize`.
+    fn on_failure(mut ctx: Context, error: Error) -> bool { false }
+    /// Any other handler failed. It is also logged, through `std.Log`.
+    fn on_error(event: str, error: Error) {}
+}
+
+/// Handles nothing, for a bot that only has commands.
+pub layer Events.None: Events {}
+
+/// Tells the person who used a command that it failed. The reason is only shown when it is the
+/// bot's own refusal, not something Discord said.
+pub fn apologize(mut ctx: Context, error: Error) needs { Rest } {
+    let text = if error is .Invalid { why } { why.clone() } else { "Something went wrong." }
+    // The interaction may have expired, and then there is nobody left to tell.
+    let _ = try ctx.whisper(text)
+}

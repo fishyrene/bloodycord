@@ -1,0 +1,84 @@
+/// The frames on the socket: a little-endian opcode and length, then that many bytes of JSON.
+namespace bloodycord.rpc
+
+/// What a frame is for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Op {
+    Handshake,
+    Frame,
+    Close,
+    Ping,
+    Pong,
+    Unknown(u32),
+}
+
+pub fn Op.from_code(code: u32) -> Op {
+    match code {
+        0 => .Handshake
+        1 => .Frame
+        2 => .Close
+        3 => .Ping
+        4 => .Pong
+        n => .Unknown(n)
+    }
+}
+
+pub fn Op.code(op: Op) -> u32 {
+    match op {
+        .Handshake => 0
+        .Frame => 1
+        .Close => 2
+        .Ping => 3
+        .Pong => 4
+        .Unknown(n) => n
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Frame { pub op: Op, pub json: str }
+
+/// The most JSON one frame may carry. A larger length means the stream is out of step.
+pub const MAX_FRAME_BYTES: u64 = 16_777_216;
+
+const HEADER_BYTES: u64 = 8;
+
+/// The bytes to send for one frame.
+pub fn encode_frame(op: Op, json: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + json.len())
+    out.push_u32_le(op.code())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+    out
+}
+
+/// Turns received bytes back into frames, however they were split up on the way.
+pub struct FrameReader { priv pending: std.bytes.Bytes }
+
+pub fn FrameReader.new() -> FrameReader { FrameReader { pending: std.bytes.Bytes.new() } }
+
+pub fn FrameReader.feed(mut r: FrameReader, bytes: [u8]) { r.pending.push_bytes(bytes) }
+
+/// Takes the next complete frame, or `.None` until more bytes arrive.
+pub fn FrameReader.next(mut r: FrameReader) -> Option<Frame> fails { Error } {
+    let have = r.pending.len()
+    if have < HEADER_BYTES { return .None }
+    let bytes = r.pending.view_of()
+    let op = Op.from_code(read_u32_le(bytes, 0))
+    let size = read_u32_le(bytes, 4).to_u64()
+    if size > MAX_FRAME_BYTES {
+        fail .Decode { what: "frame", detail: "its length is $size bytes" }
+    }
+    let end = HEADER_BYTES + size
+    if have < end { return .None }
+    let json = std.text.from_utf8_slice(bytes[HEADER_BYTES..end]) catch {
+        std.Malformed { .. } => fail .Decode { what: "frame", detail: "its text is not UTF-8" }
+    }
+    let rest = std.bytes.Bytes.with_capacity(have - end)
+    rest.push_bytes(bytes[end..have])
+    r.pending = move rest
+    .Some(Frame { op, json })
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}

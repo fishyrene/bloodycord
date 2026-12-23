@@ -1,0 +1,10 @@
+/// A Discord API library: REST, gateway, commands and events.
+/// Rich Presence is a package of its own, `bloodycord.rpc`, in `rpc/`.
+Package {
+    name: "bloodycord"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

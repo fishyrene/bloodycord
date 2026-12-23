@@ -1,0 +1,46 @@
+/// The one error type `bloodycord` calls fail with.
+namespace bloodycord
+
+/// Why a call failed.
+@derive(std.Eq)
+pub enum Error {
+    /// Discord answered with an error. `code` is Discord's own (`50013` is missing permissions)
+    /// and `detail` holds the raw `errors` object, or `""`.
+    Api { status: u16, code: i64, message: str, detail: str },
+    /// Still rate limited after every allowed retry.
+    RateLimited { retry_after_ms: u64, global: bool },
+    /// The request or socket failed before Discord answered.
+    Transport { detail: str },
+    /// Discord's answer did not have the shape `what` needs, which can mean the API changed.
+    Decode { what: str, detail: str },
+    /// The gateway connection was closed.
+    Closed { code: u16, reason: str },
+    /// The call was wrong before anything was sent.
+    Invalid { why: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Api { status, code, message, detail } => {
+                s.push("Discord answered ${status}: $message (code $code)")
+                if !detail.is_empty() { s.push(" $detail") }
+            }
+            .RateLimited { retry_after_ms, global } => {
+                let scope_name = if global { "globally" } else { "on this route" }
+                s.push("rate limited $scope_name for ${retry_after_ms} ms")
+            }
+            .Transport { detail } => s.push("connection failed: $detail")
+            .Decode { what, detail } => s.push("unexpected $what: $detail")
+            .Closed { code, reason } => s.push("connection closed ($code) $reason")
+            .Invalid { why } => s.push(why)
+        }
+    }
+}
+
+/// `text` read as JSON, naming `what` was expected when it does not fit.
+pub fn bloodycord.internal.decode<T: std.Json>(what: str, text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch {
+        bad => fail .Decode { what: what.clone(), detail: bad.format() }
+    }
+}

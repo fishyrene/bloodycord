@@ -1,0 +1,139 @@
+/// What the bot has seen of its guilds, kept up to date from gateway events.
+namespace bloodycord
+
+pub service Cache {
+    /// Takes in one gateway event.
+    fn apply(name: str, data: str) fails { Error }
+    /// The bot's own user, once a shard is ready.
+    fn me() -> Option<User>
+    fn guild_ids() -> Vec<Snowflake>
+    /// A guild with its channels, threads and roles. Members are left out: there can be very many.
+    fn guild(id: Snowflake) -> Option<Guild>
+    fn channel(id: Snowflake) -> Option<Channel>
+}
+
+/// Remembers nothing, for bots that want the memory back.
+pub layer Cache.None: Cache {
+    fn apply(_name: str, _data: str) fails { Error } {}
+    fn me() -> Option<User> { .None }
+    fn guild_ids() -> Vec<Snowflake> { [] }
+    fn guild(_id: Snowflake) -> Option<Guild> { .None }
+    fn channel(_id: Snowflake) -> Option<Channel> { .None }
+}
+
+priv struct Seen { me: Option<User>, guilds: Map<Snowflake, Guild>, homes: Map<Snowflake, Snowflake> }
+
+priv fn new_seen() -> Seen { Seen { me: .None, guilds: Map.new(), homes: Map.new() } }
+priv fn open_seen() -> std.sync.Mutex<Seen> { std.sync.Mutex.new(new_seen()) }
+priv fn close_seen(move m: std.sync.Mutex<Seen>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Cache.Live: Cache {
+    let state: std.sync.Mutex<Seen> = open_seen()
+    defer close_seen(move state)
+    fn apply(name: str, data: str) fails { Error } {
+        let done = state.with { mut s => try apply_event(mut s, name, data) }
+        done?
+    }
+    fn me() -> Option<User> { state.with { mut s => s.me.clone() } }
+    fn guild_ids() -> Vec<Snowflake> { state.with { mut s => s.guilds.keys() } }
+    fn guild(id: Snowflake) -> Option<Guild> { state.with { mut s => s.guilds.lookup(id) } }
+    fn channel(id: Snowflake) -> Option<Channel> { state.with { mut s => seen_channel(s, id) } }
+}
+
+priv fn seen_channel(s: Seen, id: Snowflake) -> Option<Channel> {
+    let home = s.homes.lookup(id) ?? return .None
+    let .Some(guild) = s.guilds.get_view(home) else { return .None }
+    for c in guild.channels { if c.id == id { return .Some(c.clone()) } }
+    for c in guild.threads { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+@derive(std.Json)
+priv struct GuildEmojis { guild_id: Snowflake, emojis: Vec<Emoji> = [] }
+@derive(std.Json)
+priv struct GuildRef { guild_id: Snowflake }
+
+/// Puts `c` in place of the channel with its ID, or at the end.
+priv fn put_channel(mut list: Vec<Channel>, move c: Channel) {
+    for i in 0..list.len() { if list[i].id == c.id { list[i] = c; return } }
+    list.push(c)
+}
+
+priv fn apply_event(mut s: Seen, name: str, data: str) fails { Error } {
+    match name {
+        "READY" => s.me = .Some(bloodycord.internal.decode<Ready>(name, data)?.user)
+        "USER_UPDATE" => s.me = .Some(bloodycord.internal.decode<User>(name, data)?)
+        "GUILD_CREATE" => {
+            let g = bloodycord.internal.decode<Guild>(name, data)?
+            if g.unavailable { return }
+            g.members = []
+            g.voice_states = []
+            for c in g.channels { s.homes.insert(c.id, g.id) }
+            for c in g.threads { s.homes.insert(c.id, g.id) }
+            s.guilds.insert(g.id, g)
+        }
+        "GUILD_UPDATE" => {
+            let g = bloodycord.internal.decode<Guild>(name, data)?
+            // An update leaves these out, so they stay as they were.
+            if s.guilds.lookup(g.id) is .Some(old) {
+                g.channels = old.channels.clone()
+                g.threads = old.threads.clone()
+                g.member_count = old.member_count
+                g.joined_at = old.joined_at.clone()
+            }
+            s.guilds.insert(g.id, g)
+        }
+        "GUILD_DELETE" => {
+            let gone = bloodycord.internal.decode<GuildGone>(name, data)?
+            if gone.unavailable { return }
+            if s.guilds.lookup(gone.id) is .Some(g) {
+                for c in g.channels { let _ = s.homes.remove(c.id) }
+                for c in g.threads { let _ = s.homes.remove(c.id) }
+            }
+            let _ = s.guilds.remove(gone.id)
+        }
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
+            let c = bloodycord.internal.decode<Channel>(name, data)?
+            let home = c.guild_id ?? return
+            let .Some(g) = s.guilds.remove(home) else { return }
+            s.homes.insert(c.id, home)
+            if c.is_thread() { put_channel(mut g.threads, c) } else { put_channel(mut g.channels, c) }
+            s.guilds.insert(home, g)
+        }
+        "CHANNEL_DELETE" | "THREAD_DELETE" => {
+            let c = bloodycord.internal.decode<Channel>(name, data)?
+            let home = c.guild_id ?? return
+            let .Some(g) = s.guilds.remove(home) else { return }
+            let _ = s.homes.remove(c.id)
+            g.channels.retain { x => x.id != c.id }
+            g.threads.retain { x => x.id != c.id }
+            s.guilds.insert(home, g)
+        }
+        "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+            let e = bloodycord.internal.decode<RoleEvent>(name, data)?
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            g.roles.retain { r => r.id != e.role.id }
+            g.roles.push(e.role)
+            s.guilds.insert(e.guild_id, g)
+        }
+        "GUILD_ROLE_DELETE" => {
+            let e = bloodycord.internal.decode<RoleGone>(name, data)?
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            g.roles.retain { r => r.id != e.role_id }
+            s.guilds.insert(e.guild_id, g)
+        }
+        "GUILD_EMOJIS_UPDATE" => {
+            let e = bloodycord.internal.decode<GuildEmojis>(name, data)?
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            g.emojis = e.emojis
+            s.guilds.insert(e.guild_id, g)
+        }
+        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
+            let home = bloodycord.internal.decode<GuildRef>(name, data)?.guild_id
+            let .Some(g) = s.guilds.remove(home) else { return }
+            if g.member_count is .Some(n) { g.member_count = .Some(if name == "GUILD_MEMBER_ADD" { n + 1 } else { std.num.max(n, 1) - 1 }) }
+            s.guilds.insert(home, g)
+        }
+        _ => {}
+    }
+}

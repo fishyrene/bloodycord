@@ -1,0 +1,142 @@
+/// Building a message to send: text, embeds, components, files and replies.
+namespace bloodycord
+
+/// A file to upload with a message. In an embed, refer to it as `attachment://NAME`.
+@derive(std.Eq)
+pub struct File {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub description: str = "",
+}
+
+/// A file holding `text`.
+pub fn File.of_text(name: str, text: str) -> File { File { name: name.clone(), data: std.bytes.of_str(text) } }
+
+/// Reads the file at `path`, keeping its name.
+pub fn File.read(path: str) -> File needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read(path) catch { e => fail .Invalid { why: "cannot read `$path`: $e" } }
+    let name = path.clone()
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() > 0 { name = parts[parts.len() - 1].clone() }
+    File { name, data }
+}
+
+/// Which mentions in a message notify people. `AllowedMentions.none()` silences all of them.
+@derive(std.Json, std.Eq)
+pub struct AllowedMentions {
+    /// Any of `"roles"`, `"users"` and `"everyone"`.
+    pub parse: Vec<str> = [],
+    @std.Json(omit_empty) pub roles: Vec<Snowflake> = [],
+    @std.Json(omit_empty) pub users: Vec<Snowflake> = [],
+    pub replied_user: bool = false,
+}
+
+pub fn AllowedMentions.none() -> AllowedMentions { AllowedMentions {} }
+
+/// A message to send, or the changes to make to one. What you leave out stays unset, and an edit
+/// keeps the old value.
+@derive(std.Eq)
+pub struct NewMessage {
+    pub content: Option<str> = .None,
+    pub embeds: Option<Vec<Embed>> = .None,
+    pub components: Option<Vec<Component>> = .None,
+    pub files: Vec<File> = [],
+    /// `MESSAGE_*` bits.
+    pub flags: u64 = 0,
+    pub tts: bool = false,
+    pub reference: Option<MessageReference> = .None,
+    pub allowed_mentions: Option<AllowedMentions> = .None,
+    pub sticker_ids: Vec<Snowflake> = [],
+    pub poll: Option<Poll> = .None,
+    /// Webhooks only: the name and avatar to post as.
+    pub username: str = "",
+    pub avatar_url: str = "",
+}
+
+pub fn NewMessage.new() -> NewMessage { NewMessage {} }
+
+/// A message with just this text.
+pub fn NewMessage.text(content: str) -> NewMessage { NewMessage { content: .Some(content.clone()) } }
+
+/// A message with just this embed.
+pub fn NewMessage.embed(move embed: Embed) -> NewMessage { NewMessage { embeds: .Some([embed]) } }
+
+/// A message made only of components, such as text blocks and containers. Discord then allows no
+/// `content` or embeds in it.
+pub fn NewMessage.layout(move components: Vec<Component>) -> NewMessage {
+    NewMessage { components: .Some(components), flags: MESSAGE_COMPONENTS_V2 }
+}
+
+pub fn NewMessage.with_content(move m: NewMessage, text: str) -> NewMessage { m.content = .Some(text.clone()); m }
+
+/// Adds an embed. A message holds up to ten.
+pub fn NewMessage.with_embed(move m: NewMessage, move embed: Embed) -> NewMessage {
+    let list = std.mem.take(mut m.embeds) ?? []
+    list.push(embed)
+    m.embeds = .Some(list)
+    m
+}
+
+/// Adds a row of buttons, or one select.
+pub fn NewMessage.with_row(move m: NewMessage, move items: Vec<Component>) -> NewMessage {
+    let list = std.mem.take(mut m.components) ?? []
+    list.push(Component.row(items))
+    m.components = .Some(list)
+    m
+}
+
+/// Removes every component, for an edit that retires old buttons.
+pub fn NewMessage.without_components(move m: NewMessage) -> NewMessage { m.components = .Some([]); m }
+pub fn NewMessage.with_file(move m: NewMessage, move file: File) -> NewMessage { m.files.push(file); m }
+pub fn NewMessage.with_poll(move m: NewMessage, move poll: Poll) -> NewMessage { m.poll = .Some(poll); m }
+pub fn NewMessage.with_mentions(move m: NewMessage, move allowed: AllowedMentions) -> NewMessage { m.allowed_mentions = .Some(allowed); m }
+pub fn NewMessage.with_flags(move m: NewMessage, flags: u64) -> NewMessage { m.flags = m.flags | flags; m }
+
+/// Shows the reply only to the person who used the command. Interactions only.
+pub fn NewMessage.ephemeral(move m: NewMessage) -> NewMessage { m.flags = m.flags | MESSAGE_EPHEMERAL; m }
+
+/// Makes this a reply to `message` in the same channel.
+pub fn NewMessage.reply_to(move m: NewMessage, message: Snowflake) -> NewMessage {
+    m.reference = .Some(MessageReference { message_id: .Some(message) })
+    m
+}
+
+/// Posts under another name and picture. Webhooks only.
+pub fn NewMessage.posing_as(move m: NewMessage, username: str, avatar_url: str) -> NewMessage {
+    m.username = username.clone()
+    m.avatar_url = avatar_url.clone()
+    m
+}
+
+/// Writes the fields of `m` into the open JSON object.
+priv fn write_message(mut w: std.json.Writer, m: NewMessage) {
+    if m.content is .Some(content) { w.field_str("content", content) }
+    if m.embeds is .Some(embeds) { w.field("embeds", embeds) }
+    if m.components is .Some(components) { w.field("components", components) }
+    if m.flags != 0 { w.field_u64("flags", m.flags) }
+    if m.tts { w.field_bool("tts", true) }
+    if m.reference is .Some(reference) { w.field("message_reference", reference) }
+    if m.allowed_mentions is .Some(allowed) { w.field("allowed_mentions", allowed) }
+    if !m.sticker_ids.is_empty() { w.field("sticker_ids", m.sticker_ids) }
+    if m.poll is .Some(poll) { w.field("poll", poll) }
+    if !m.username.is_empty() { w.field_str("username", m.username) }
+    if !m.avatar_url.is_empty() { w.field_str("avatar_url", m.avatar_url) }
+    if !m.files.is_empty() {
+        w.field_array("attachments") { mut list =>
+            for i in 0..m.files.len() {
+                list.object { mut one =>
+                    one.field_u64("id", i)
+                    one.field_str("filename", m.files[i].name)
+                    if !m.files[i].description.is_empty() { one.field_str("description", m.files[i].description) }
+                }
+            }
+        }
+    }
+}
+
+/// The JSON body of a message request.
+pub fn bloodycord.internal.message_body(m: NewMessage) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o => write_message(mut o, m) }
+    w.finish()
+}

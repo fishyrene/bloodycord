@@ -1,0 +1,282 @@
+/// `@derive(bloodycord.Commands)`: turns a service into slash commands. Each operation is one
+/// command, its doc comment the description, and its parameters after `ctx` the options.
+namespace bloodycord
+
+/// On an operation: `@bloodycord.command(...)` with any of
+///
+/// - `name`: what people type, when it is not the operation's name
+/// - `description`: instead of the doc comment
+/// - `group`: puts it under another name, so `group: "admin"` gives `/admin kick`
+/// - `kind`: `"user"` or `"message"` for a right-click command
+/// - `guild_only`, `owner_only`, `nsfw`, `user_install`: `true`
+/// - `cooldown`: seconds
+/// - `permissions`, `bot_permissions`: names such as `"BAN_MEMBERS | KICK_MEMBERS"`
+pub trait command {}
+
+/// On an operation: `@bloodycord.options(text: "What to say")` describes its options.
+pub trait options {}
+
+/// On an operation: `@bloodycord.choices(size: "small|medium|large")` limits an option to a list.
+pub trait choices {}
+
+/// On an operation: `@bloodycord.limits(count: "1..10")` bounds a number, or a string's length.
+pub trait limits {}
+
+/// On an operation: `@bloodycord.autocomplete(query: true)` asks `Events.on_autocomplete` while
+/// people type.
+pub trait autocomplete {}
+
+pub fn bloodycord.internal.new_spec(name: str, description: str) -> CommandSpec {
+    CommandSpec { name: name.clone(), description: description.clone() }
+}
+pub fn bloodycord.internal.set_flag(mut c: CommandSpec, key: str) {
+    match key {
+        "guild_only" => c.guild_only = true
+        "owner_only" => c.owner_only = true
+        "nsfw" => c.nsfw = true
+        "user_install" => c.user_install = true
+        _ => {}
+    }
+}
+pub fn bloodycord.internal.set_number(mut c: CommandSpec, key: str, value: u64) {
+    match key {
+        "cooldown" => c.cooldown = value
+        "kind" => c.kind = value.to_u8()
+        "permissions" => c.permissions = Permissions.of(value)
+        "bot_permissions" => c.bot_permissions = Permissions.of(value)
+        _ => {}
+    }
+}
+pub fn bloodycord.internal.add_option<T: OptionValue>(mut c: CommandSpec, name: str, description: str, choice_list: str, range: str, completes: bool) {
+    let o = OptionSpec { name: name.clone(), kind: T.kind(), required: T.required(), description: description.clone(), autocomplete: completes }
+    if !choice_list.is_empty() { o.choices = [c.trim() for c in choice_list.split("|")] }
+    let (min, max) = parse_range(range)
+    o.min = min
+    o.max = max
+    c.options.push(o)
+}
+pub fn bloodycord.internal.push_spec(mut v: Vec<CommandSpec>, move c: CommandSpec) { v.push(c) }
+pub fn bloodycord.internal.read_option<T: OptionValue>(ctx: Context, name: str) -> T fails { Error } { T.read(ctx, name)? }
+/// What `dispatch` matches on: right-click commands get a mark, as they may share a name.
+pub fn bloodycord.internal.command_key(ctx: Context) -> str { "${ctx.interaction.data.kind}:${ctx.command}" }
+
+/// `"1..10"`, `"1.."` or `"..10"` as bounds.
+priv fn parse_range(range: str) -> (Option<i64>, Option<i64>) {
+    let at = range.find("..") catch { std.NotFound {} => return (.None, .None) }
+    ((try std.num.parse_i64(range[0..at])).ok(), (try std.num.parse_i64(range[at + 2..range.len()])).ok())
+}
+
+@deriver(derive_commands,
+    outputs: ["layer {T}.Set"],
+    uses: [command, options, choices, limits, autocomplete, Context, CommandSpec, CommandSet, std.Vec,
+        bloodycord.internal.new_spec, bloodycord.internal.set_flag, bloodycord.internal.set_number,
+        bloodycord.internal.add_option, bloodycord.internal.push_spec,
+        bloodycord.internal.read_option, bloodycord.internal.command_key],
+)
+/// Makes a service's operations slash commands:
+///
+/// ```blood
+/// @derive(bloodycord.Commands)
+/// service Fun {
+///     /// Rolls a die
+///     @bloodycord.options(sides: "How many sides it has")
+///     fn roll(mut ctx: bloodycord.Context, sides: Option<i64>) fails { bloodycord.Error }
+/// }
+/// ```
+pub trait Commands {}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
+}
+priv fn text_arg(mut b: std.meta.Builder, s: str) -> std.meta.CallArg { let e = std.meta.str_lit(mut b, s); std.meta.read_arg(e) }
+
+@budget(max_steps: 8000000)
+pub fn derive_commands(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_commands(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+/// What the attributes on one operation say.
+priv struct OpNotes {
+    name: str,
+    description: str,
+    group: str = "",
+    kind: u8 = COMMAND_CHAT,
+    flags: Vec<str> = [],
+    numbers: Vec<(str, u64)> = [],
+    help: Vec<(str, str)> = [],
+    choices: Vec<(str, str)> = [],
+    limits: Vec<(str, str)> = [],
+    completes: Vec<str> = [],
+}
+
+priv fn note_of(list: Vec<(str, str)>, key: str) -> str {
+    for (k, v) in list { if k == key { return v.clone() } }
+    ""
+}
+
+priv fn permission_bits(op: str, names: str) -> u64 fails { std.meta.Refused } {
+    let p = Permissions.parse(names) catch { e => fail refuse(op, "$e") }
+    p.bits
+}
+
+/// Reads one `@bloodycord.command(...)` argument.
+priv fn read_command_arg(mut n: OpNotes, op: str, key: str, value: std.meta.AttrValue) fails { std.meta.Refused } {
+    match value {
+        std.meta.AttrValue.Str { value } => match key {
+            "name" => n.name = value.clone()
+            "description" => n.description = value.clone()
+            "group" => n.group = value.clone()
+            "kind" => {
+                if value == "user" { n.kind = COMMAND_USER } else if value == "message" { n.kind = COMMAND_MESSAGE } else if value != "chat" {
+                    fail refuse(op, "`kind` is \"chat\", \"user\" or \"message\"")
+                }
+            }
+            "permissions" | "bot_permissions" => n.numbers.push((key.clone(), permission_bits(op, value)?))
+            _ => fail refuse(op, "`@bloodycord.command` has no text setting `$key`")
+        }
+        std.meta.AttrValue.Bool { value } => {
+            if key != "guild_only" && key != "owner_only" && key != "nsfw" && key != "user_install" {
+                fail refuse(op, "`@bloodycord.command` has no setting `$key` that is true or false")
+            }
+            if value { n.flags.push(key.clone()) }
+        }
+        std.meta.AttrValue.Int { value } => {
+            if key != "cooldown" { fail refuse(op, "`@bloodycord.command` has no number setting `$key`") }
+            n.numbers.push((key.clone(), value.to_u64()))
+        }
+        _ => fail refuse(op, "`$key` cannot hold that")
+    }
+}
+
+priv fn build_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refuse("", "`@derive(bloodycord.Commands)` goes on a service") }
+    let a_command = std.meta.declared_use(s, "bloodycord.command")?
+    let a_options = std.meta.declared_use(s, "bloodycord.options")?
+    let a_choices = std.meta.declared_use(s, "bloodycord.choices")?
+    let a_limits = std.meta.declared_use(s, "bloodycord.limits")?
+    let a_complete = std.meta.declared_use(s, "bloodycord.autocomplete")?
+    let d_spec = std.meta.declared_use(s, "bloodycord.CommandSpec")?
+    let d_vec = std.meta.declared_use(s, "std.Vec")?
+    let d_set = std.meta.declared_use(s, "bloodycord.CommandSet")?
+    let f_new = std.meta.declared_use(s, "bloodycord.internal.new_spec")?
+    let f_flag = std.meta.declared_use(s, "bloodycord.internal.set_flag")?
+    let f_number = std.meta.declared_use(s, "bloodycord.internal.set_number")?
+    let f_option = std.meta.declared_use(s, "bloodycord.internal.add_option")?
+    let f_push = std.meta.declared_use(s, "bloodycord.internal.push_spec")?
+    let f_read = std.meta.declared_use(s, "bloodycord.internal.read_option")?
+    let f_key = std.meta.declared_use(s, "bloodycord.internal.command_key")?
+    let b = std.meta.builder(s)
+    let spec_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: d_spec, args: [] })
+    let specs_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: d_vec, args: [spec_ty] })
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let set_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: d_set, args: [] })
+
+    let stmts: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        let op_name = op.sig.name.clone()
+        let n = OpNotes { name: op_name.clone(), description: op.doc.trim() }
+        for a in op.attrs {
+            for arg in a.args {
+                if a.by.id == a_command.id { read_command_arg(mut n, op_name, arg.key, arg.value)?; continue }
+                let is_param = false
+                for i in 1..op.sig.params.len() { if op.sig.params[i].name == arg.key { is_param = true } }
+                let is_ours = a.by.id == a_options.id || a.by.id == a_choices.id || a.by.id == a_limits.id || a.by.id == a_complete.id
+                if !is_ours { continue }
+                if !is_param { fail refuse(op_name, "`${arg.key}` is not an option of this command") }
+                if a.by.id == a_complete.id { n.completes.push(arg.key.clone()); continue }
+                let std.meta.AttrValue.Str { value } = arg.value else { fail refuse(op_name, "`${arg.key}` wants text here") }
+                let pair = (arg.key.clone(), value.clone())
+                if a.by.id == a_options.id { n.help.push(pair) } else if a.by.id == a_choices.id { n.choices.push(pair) } else { n.limits.push(pair) }
+            }
+        }
+        if op.sig.params.len() == 0 { fail refuse(op_name, "a command takes `mut ctx: bloodycord.Context` first") }
+        if n.kind != COMMAND_CHAT && op.sig.params.len() > 1 { fail refuse(op_name, "a right-click command has no options: use `ctx.target_user()` or `ctx.target_message()`") }
+        if n.kind == COMMAND_CHAT && n.description.is_empty() { fail refuse(op_name, "Discord wants a description: add a `///` comment") }
+        if n.description.len() > 100 { fail refuse(op_name, "the description is longer than Discord's 100 characters") }
+        if n.name.len() > 32 { fail refuse(op_name, "the name is longer than Discord's 32 characters") }
+        let path = if n.group.is_empty() { n.name.clone() } else { "${n.group} ${n.name}" }
+
+        let a1 = text_arg(mut b, path)
+        let a2 = text_arg(mut b, if n.kind == COMMAND_CHAT { n.description } else { "" })
+        let made = call(mut b, f_new, [], [a1, a2])
+        let inner: Vec<std.meta.Expr> = []
+        if n.kind != COMMAND_CHAT { n.numbers.push(("kind", n.kind.to_u64())) }
+        for flag in n.flags {
+            let spec = std.meta.local(mut b, "spec")
+            let key = text_arg(mut b, flag)
+            inner.push(call(mut b, f_flag, [], [std.meta.inout_arg(spec), key]))
+        }
+        for (key_name, value) in n.numbers {
+            let spec = std.meta.local(mut b, "spec")
+            let key = text_arg(mut b, key_name)
+            let number = std.meta.u64_lit(mut b, value)
+            inner.push(call(mut b, f_number, [], [std.meta.inout_arg(spec), key, std.meta.read_arg(number)]))
+        }
+        let ctx = std.meta.local(mut b, "ctx")
+        let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(ctx)]
+        for i in 1..op.sig.params.len() {
+            let p = op.sig.params[i]
+            let ty = p.ty
+            if std.meta.ty_node(s, p.ty) is std.meta.TyNode.View { elem } { ty = elem }
+            let spec = std.meta.local(mut b, "spec")
+            let name_arg = text_arg(mut b, p.name)
+            let help = text_arg(mut b, note_of(n.help, p.name))
+            let choice_list = text_arg(mut b, note_of(n.choices, p.name))
+            let range = text_arg(mut b, note_of(n.limits, p.name))
+            let completes = std.meta.bool_lit(mut b, n.completes.contains(p.name))
+            inner.push(call(mut b, f_option, [ty], [std.meta.inout_arg(spec), name_arg, help, choice_list, range, std.meta.read_arg(completes)]))
+            let ctx_read = std.meta.local(mut b, "ctx")
+            let name_read = text_arg(mut b, p.name)
+            let read = call(mut b, f_read, [ty], [std.meta.read_arg(ctx_read), name_read])
+            let read_or_fail = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+            args.push(std.meta.CallArg { convention: p.convention, value: read_or_fail })
+        }
+        let out = std.meta.local(mut b, "out")
+        let spec = std.meta.local(mut b, "spec")
+        inner.push(call(mut b, f_push, [], [std.meta.inout_arg(out), std.meta.CallArg { convention: .Move, value: spec }]))
+        let body = std.meta.block_stmts(mut b, inner)
+        stmts.push(std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: spec_ty, value: made, name: "spec", body }))
+
+        let run = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: op_name.clone(), args })
+        let run_or_fail = if op.sig.fails.len() > 0 { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: run }) } else { run }
+        let yes = std.meta.bool_lit(mut b, true)
+        let arm_body = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts: [run_or_fail], has_tail: true, tail: yes })
+        let pat = std.meta.str_pat(mut b, "${n.kind}:$path")
+        arms.push(std.meta.arm(mut b, pat, arm_body))
+    }
+
+    // specs(): the set below this one, then these commands.
+    let below = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: d_set, type_args: [], has_member: true, member: "specs", args: [] })
+    let out_tail = std.meta.local(mut b, "out")
+    let block = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail: out_tail })
+    let specs_body = std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: specs_ty, value: below, name: "out", body: block })
+
+    // dispatch(): these commands, else the set below.
+    let ctx_down = std.meta.local(mut b, "ctx")
+    let down = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: d_set, type_args: [], has_member: true, member: "dispatch", args: [std.meta.inout_arg(ctx_down)] })
+    let down_or_fail = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: down })
+    let wild = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, wild, down_or_fail))
+    let key_local = std.meta.local(mut b, "key")
+    let pick = std.meta.push_expr(mut b, std.meta.ExprNode.Match { scrutinee: key_local, arms })
+    let ctx_key = std.meta.local(mut b, "ctx")
+    let key_of = call(mut b, f_key, [], [std.meta.read_arg(ctx_key)])
+    let dispatch_body = std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: str_ty, value: key_of, name: "key", body: pick })
+
+    let layer_item = std.meta.Item.Layer {
+        name: "${info.name}.Set"
+        params: []
+        needs: [target_ty, set_ty]
+        ops: [
+            std.meta.ImplFn { name: "specs", overflow: .Default, body: specs_body }
+            std.meta.ImplFn { name: "dispatch", overflow: .Default, body: dispatch_body }
+        ]
+        target: .Some(d_set)
+    }
+    std.meta.items(b, [layer_item])
+}

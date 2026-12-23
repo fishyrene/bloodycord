@@ -1,0 +1,219 @@
+/// Guilds, channels, emoji and the other things a guild holds.
+namespace bloodycord
+
+pub const CHANNEL_TEXT: u8 = 0
+pub const CHANNEL_DM: u8 = 1
+pub const CHANNEL_VOICE: u8 = 2
+pub const CHANNEL_GROUP_DM: u8 = 3
+pub const CHANNEL_CATEGORY: u8 = 4
+pub const CHANNEL_ANNOUNCEMENT: u8 = 5
+pub const CHANNEL_ANNOUNCEMENT_THREAD: u8 = 10
+pub const CHANNEL_PUBLIC_THREAD: u8 = 11
+pub const CHANNEL_PRIVATE_THREAD: u8 = 12
+pub const CHANNEL_STAGE: u8 = 13
+pub const CHANNEL_DIRECTORY: u8 = 14
+pub const CHANNEL_FORUM: u8 = 15
+pub const CHANNEL_MEDIA: u8 = 16
+
+/// A permission change for one role (`kind` 0) or member (`kind` 1) in a channel.
+@derive(std.Json, std.Eq)
+pub struct Overwrite {
+    pub id: Snowflake,
+    @std.Json(rename: "type") pub kind: u8 = 0,
+    pub allow: Permissions = Permissions {},
+    pub deny: Permissions = Permissions {},
+}
+
+@derive(std.Json, std.Eq)
+pub struct ThreadMetadata {
+    pub archived: bool = false,
+    pub auto_archive_duration: u64 = 0,
+    pub archive_timestamp: Option<str> = .None,
+    pub locked: bool = false,
+    pub invitable: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ForumTag {
+    pub id: Snowflake = Snowflake {},
+    @std.Json(omit_empty) pub name: str = "",
+    pub moderated: bool = false,
+    pub emoji_id: Option<Snowflake> = .None,
+    pub emoji_name: Option<str> = .None,
+}
+
+/// A text, voice, forum or DM channel, a category or a thread: `kind` says which.
+@derive(std.Json, std.Eq)
+pub struct Channel {
+    pub id: Snowflake,
+    @std.Json(rename: "type") pub kind: u8 = 0,
+    pub guild_id: Option<Snowflake> = .None,
+    pub name: Option<str> = .None,
+    pub topic: Option<str> = .None,
+    pub position: Option<i64> = .None,
+    pub parent_id: Option<Snowflake> = .None,
+    pub nsfw: bool = false,
+    pub last_message_id: Option<Snowflake> = .None,
+    pub rate_limit_per_user: Option<u64> = .None,
+    pub bitrate: Option<u64> = .None,
+    pub user_limit: Option<u64> = .None,
+    @std.Json(omit_empty) pub permission_overwrites: Vec<Overwrite> = [],
+    @std.Json(omit_empty) pub recipients: Vec<User> = [],
+    pub owner_id: Option<Snowflake> = .None,
+    pub message_count: Option<u64> = .None,
+    pub member_count: Option<u64> = .None,
+    pub thread_metadata: Option<ThreadMetadata> = .None,
+    @std.Json(omit_empty) pub available_tags: Vec<ForumTag> = [],
+    @std.Json(omit_empty) pub applied_tags: Vec<Snowflake> = [],
+    pub flags: u64 = 0,
+    /// The caller's permissions here, only sent with interactions.
+    pub permissions: Option<Permissions> = .None,
+}
+
+/// Text that links to this channel in a message.
+pub fn Channel.mention(c: Channel) -> str { "<#${c.id}>" }
+
+/// Whether this is a thread of any kind.
+pub fn Channel.is_thread(c: Channel) -> bool { c.kind >= CHANNEL_ANNOUNCEMENT_THREAD && c.kind <= CHANNEL_PRIVATE_THREAD }
+
+/// A custom emoji, or a plain Unicode one when `id` is `.None`.
+@derive(std.Json, std.Eq)
+pub struct Emoji {
+    pub id: Option<Snowflake> = .None,
+    pub name: Option<str> = .None,
+    pub animated: bool = false,
+    @std.Json(omit_empty) pub roles: Vec<Snowflake> = [],
+    pub user: Option<User> = .None,
+    pub managed: bool = false,
+    pub available: Option<bool> = .None,
+}
+
+/// A plain Unicode emoji such as `"👍"`.
+pub fn Emoji.unicode(symbol: str) -> Emoji { Emoji { name: .Some(symbol.clone()) } }
+
+/// A custom emoji by name and ID.
+pub fn Emoji.custom(name: str, id: Snowflake) -> Emoji { Emoji { id: .Some(id), name: .Some(name.clone()) } }
+
+/// Text that shows this emoji in a message.
+pub fn Emoji.mention(e: Emoji) -> str {
+    let name = e.name.clone() ?? ""
+    let mark = if e.animated { "a" } else { "" }
+    if e.id is .Some(id) { "<$mark:$name:$id>" } else { name }
+}
+
+@derive(std.Json, std.Eq)
+pub struct Sticker {
+    pub id: Snowflake,
+    @std.Json(omit_empty) pub name: str = "",
+    pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub tags: str = "",
+    @std.Json(rename: "type") pub kind: u8 = 0,
+    pub format_type: u8 = 0,
+    pub guild_id: Option<Snowflake> = .None,
+}
+
+/// Someone's voice connection. `channel_id` is `.None` once they leave.
+@derive(std.Json, std.Eq)
+pub struct VoiceState {
+    pub guild_id: Option<Snowflake> = .None,
+    pub channel_id: Option<Snowflake> = .None,
+    pub user_id: Snowflake,
+    pub member: Option<Member> = .None,
+    @std.Json(omit_empty) pub session_id: str = "",
+    pub deaf: bool = false,
+    pub mute: bool = false,
+    pub self_deaf: bool = false,
+    pub self_mute: bool = false,
+    pub self_stream: bool = false,
+    pub self_video: bool = false,
+    pub suppress: bool = false,
+}
+
+/// A server. The lists are only filled by the gateway; REST leaves some of them out.
+@derive(std.Json, std.Eq)
+pub struct Guild {
+    pub id: Snowflake,
+    @std.Json(omit_empty) pub name: str = "",
+    pub icon: Option<str> = .None,
+    pub banner: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub owner_id: Snowflake = Snowflake {},
+    pub verification_level: u8 = 0,
+    @std.Json(omit_empty) pub roles: Vec<Role> = [],
+    @std.Json(omit_empty) pub emojis: Vec<Emoji> = [],
+    @std.Json(omit_empty) pub stickers: Vec<Sticker> = [],
+    @std.Json(omit_empty) pub features: Vec<str> = [],
+    @std.Json(omit_empty) pub channels: Vec<Channel> = [],
+    @std.Json(omit_empty) pub threads: Vec<Channel> = [],
+    @std.Json(omit_empty) pub members: Vec<Member> = [],
+    @std.Json(omit_empty) pub voice_states: Vec<VoiceState> = [],
+    pub system_channel_id: Option<Snowflake> = .None,
+    pub rules_channel_id: Option<Snowflake> = .None,
+    pub afk_channel_id: Option<Snowflake> = .None,
+    pub vanity_url_code: Option<str> = .None,
+    pub premium_tier: u8 = 0,
+    pub premium_subscription_count: Option<u64> = .None,
+    @std.Json(omit_empty) pub preferred_locale: str = "",
+    pub member_count: Option<u64> = .None,
+    pub approximate_member_count: Option<u64> = .None,
+    pub approximate_presence_count: Option<u64> = .None,
+    /// The bot's own permissions, in a list of the current user's guilds.
+    pub permissions: Option<Permissions> = .None,
+    pub joined_at: Option<str> = .None,
+    /// `true` while Discord cannot reach the guild (an outage).
+    pub unavailable: bool = false,
+}
+
+/// The address of the server icon, if it has one.
+pub fn Guild.icon_url(g: Guild) -> Option<str> {
+    if g.icon is .Some(hash) { .Some(cdn_image("icons/${g.id}/$hash", hash)) } else { .None }
+}
+
+/// The role with this ID, if the guild has it.
+pub fn Guild.role(g: Guild, id: Snowflake) -> Option<Role> {
+    for role in g.roles { if role.id == id { return .Some(role.clone()) } }
+    .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct Invite {
+    pub code: str,
+    pub guild: Option<Guild> = .None,
+    pub channel: Option<Channel> = .None,
+    pub inviter: Option<User> = .None,
+    pub approximate_member_count: Option<u64> = .None,
+    pub approximate_presence_count: Option<u64> = .None,
+    pub expires_at: Option<str> = .None,
+    pub uses: Option<u64> = .None,
+    pub max_uses: Option<u64> = .None,
+    pub max_age: Option<u64> = .None,
+    pub temporary: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Webhook {
+    pub id: Snowflake,
+    @std.Json(rename: "type") pub kind: u8 = 1,
+    pub guild_id: Option<Snowflake> = .None,
+    pub channel_id: Option<Snowflake> = .None,
+    pub name: Option<str> = .None,
+    pub avatar: Option<str> = .None,
+    pub token: Option<str> = .None,
+    pub application_id: Option<Snowflake> = .None,
+    pub url: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ScheduledEvent {
+    pub id: Snowflake,
+    pub guild_id: Snowflake = Snowflake {},
+    pub channel_id: Option<Snowflake> = .None,
+    pub creator_id: Option<Snowflake> = .None,
+    @std.Json(omit_empty) pub name: str = "",
+    pub description: Option<str> = .None,
+    @std.Json(omit_empty) pub scheduled_start_time: str = "",
+    pub scheduled_end_time: Option<str> = .None,
+    pub status: u8 = 0,
+    pub entity_type: u8 = 0,
+    pub user_count: Option<u64> = .None,
+}

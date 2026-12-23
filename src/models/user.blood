@@ -1,0 +1,96 @@
+/// Users, members and roles.
+namespace bloodycord
+
+/// A Discord account. In partial payloads only `id` is sure to be set.
+@derive(std.Json, std.Eq)
+pub struct User {
+    pub id: Snowflake,
+    @std.Json(omit_empty) pub username: str = "",
+    @std.Json(omit_empty) pub discriminator: str = "",
+    pub global_name: Option<str> = .None,
+    pub avatar: Option<str> = .None,
+    pub bot: bool = false,
+    pub system: bool = false,
+    pub banner: Option<str> = .None,
+    pub accent_color: Option<u32> = .None,
+    pub locale: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub verified: Option<bool> = .None,
+    pub public_flags: u64 = 0,
+    pub premium_type: Option<u8> = .None,
+}
+
+/// The display name, or the username when none is set.
+pub fn User.display_name(u: User) -> str { u.global_name.clone() ?? u.username.clone() }
+
+/// Text that mentions this user in a message.
+pub fn User.mention(u: User) -> str { "<@${u.id}>" }
+
+/// The address of the avatar, or of Discord's default one when none is set.
+pub fn User.avatar_url(u: User) -> str {
+    match u.avatar {
+        .Some(hash) => cdn_image("avatars/${u.id}/$hash", hash)
+        .None => "https://cdn.discordapp.com/embed/avatars/${(u.id.value >> 22) % 6}.png"
+    }
+}
+
+/// `path` on Discord's CDN, animated when `hash` says the image is.
+priv fn cdn_image(path: str, hash: str) -> str {
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" }
+    "https://cdn.discordapp.com/$path.$ext"
+}
+
+/// A user inside one guild. `user` is missing on the member that comes with a message.
+@derive(std.Json, std.Eq)
+pub struct Member {
+    pub user: Option<User> = .None,
+    pub nick: Option<str> = .None,
+    pub avatar: Option<str> = .None,
+    @std.Json(omit_empty) pub roles: Vec<Snowflake> = [],
+    pub joined_at: Option<str> = .None,
+    pub premium_since: Option<str> = .None,
+    pub deaf: bool = false,
+    pub mute: bool = false,
+    pub pending: bool = false,
+    pub flags: u64 = 0,
+    /// Total permissions in the channel, only sent with interactions.
+    pub permissions: Option<Permissions> = .None,
+    pub communication_disabled_until: Option<str> = .None,
+    /// Set on member events, which say which guild they happened in.
+    pub guild_id: Option<Snowflake> = .None,
+}
+
+/// The nickname, else the display name.
+pub fn Member.display_name(m: Member) -> str {
+    if m.nick is .Some(nick) { return nick.clone() }
+    if m.user is .Some(user) { return user.display_name() }
+    ""
+}
+
+/// Whether the member has `role`.
+pub fn Member.has_role(m: Member, role: Snowflake) -> bool { m.roles.contains(role) }
+
+@derive(std.Json, std.Eq)
+pub struct Role {
+    pub id: Snowflake,
+    @std.Json(omit_empty) pub name: str = "",
+    pub color: u32 = 0,
+    pub hoist: bool = false,
+    pub icon: Option<str> = .None,
+    pub unicode_emoji: Option<str> = .None,
+    pub position: i64 = 0,
+    pub permissions: Permissions = Permissions {},
+    pub managed: bool = false,
+    pub mentionable: bool = false,
+    pub flags: u64 = 0,
+}
+
+/// Text that mentions this role in a message.
+pub fn Role.mention(r: Role) -> str { "<@&${r.id}>" }
+
+/// A user banned from a guild.
+@derive(std.Json, std.Eq)
+pub struct Ban {
+    pub reason: Option<str> = .None,
+    pub user: User,
+}

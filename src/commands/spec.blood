@@ -1,0 +1,279 @@
+/// What Discord is told about each command, and the values its options can hold.
+namespace bloodycord
+
+pub const COMMAND_CHAT: u8 = 1
+pub const COMMAND_USER: u8 = 2
+pub const COMMAND_MESSAGE: u8 = 3
+
+@derive(std.Eq, std.Show)
+pub struct OptionSpec {
+    pub name: str,
+    pub kind: u8,
+    pub required: bool,
+    pub description: str = "",
+    pub choices: Vec<str> = [],
+    /// Bounds: a number's value, or a string's length.
+    pub min: Option<i64> = .None,
+    pub max: Option<i64> = .None,
+    pub autocomplete: bool = false,
+}
+
+/// One command, as `@derive(bloodycord.Commands)` describes it.
+@derive(std.Eq, std.Show)
+pub struct CommandSpec {
+    /// What people type, such as `"ping"` or `"admin kick"`.
+    pub name: str,
+    pub description: str = "",
+    pub kind: u8 = COMMAND_CHAT,
+    pub guild_only: bool = false,
+    pub owner_only: bool = false,
+    pub nsfw: bool = false,
+    /// Whether people can install the bot on their account and use this anywhere.
+    pub user_install: bool = false,
+    /// Seconds one person waits between uses.
+    pub cooldown: u64 = 0,
+    /// What the person needs, and what the bot needs.
+    pub permissions: Permissions = Permissions {},
+    pub bot_permissions: Permissions = Permissions {},
+    pub options: Vec<OptionSpec> = [],
+}
+
+/// The commands a bot has. `@derive(bloodycord.Commands)` writes a layer of this for a service,
+/// named after it: `service Fun` gives `Fun.Set`. Sets stack, so provide as many as you like; a
+/// layer that wraps `dispatch` is middleware.
+pub service CommandSet {
+    fn specs() -> Vec<CommandSpec>
+    /// Runs the command `ctx` names. `false` when there is no such command.
+    fn dispatch(mut ctx: Context) -> bool fails { Error }
+}
+
+/// No commands: what every stack of sets starts from.
+pub layer CommandSet.None: CommandSet {
+    fn specs() -> Vec<CommandSpec> { [] }
+    fn dispatch(mut ctx: Context) -> bool fails { Error } { let _ = ctx.answer; false }
+}
+
+/// A type a command can take as an option. `Option<T>` makes it optional.
+pub trait OptionValue {
+    fn kind() -> u8
+    fn required() -> bool
+    fn read(ctx: Context, name: str) -> Self fails { Error }
+}
+
+/// The JSON text of option `name`, if it was filled in.
+priv fn raw_option(ctx: Context, name: str) -> Option<str> {
+    for o in ctx.options { if o.name == name { return .Some(o.value.clone()) } }
+    .None
+}
+
+priv fn read_json<T: std.Json>(ctx: Context, name: str) -> T fails { Error } {
+    let raw = raw_option(ctx, name) ?? fail .Invalid { why: "option `$name` is missing" }
+    bloodycord.internal.decode<T>("option `$name`", raw)?
+}
+
+/// Looks up the object an option's ID refers to.
+priv fn read_ref<T: std.Clone>(ctx: Context, name: str, from: Map<str, T>) -> T fails { Error } {
+    let id = read_json<str>(ctx, name)?
+    from.lookup(id) ?? fail .Decode { what: "option `$name`", detail: "Discord sent no details for $id" }
+}
+
+impl OptionValue for str {
+    fn kind() -> u8 { OPTION_STRING }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> str fails { Error } { read_json<str>(ctx, name)? }
+}
+impl OptionValue for i64 {
+    fn kind() -> u8 { OPTION_INTEGER }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> i64 fails { Error } { read_json<i64>(ctx, name)? }
+}
+impl OptionValue for f64 {
+    fn kind() -> u8 { OPTION_NUMBER }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> f64 fails { Error } { read_json<f64>(ctx, name)? }
+}
+impl OptionValue for bool {
+    fn kind() -> u8 { OPTION_BOOLEAN }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> bool fails { Error } { read_json<bool>(ctx, name)? }
+}
+impl OptionValue for User {
+    fn kind() -> u8 { OPTION_USER }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> User fails { Error } { read_ref(ctx, name, ctx.interaction.data.resolved.users)? }
+}
+/// The picked user as a guild member. `user` is filled in from the same interaction.
+impl OptionValue for Member {
+    fn kind() -> u8 { OPTION_USER }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> Member fails { Error } {
+        let member = read_ref(ctx, name, ctx.interaction.data.resolved.members)?
+        member.user = .Some(read_ref(ctx, name, ctx.interaction.data.resolved.users)?)
+        member
+    }
+}
+impl OptionValue for Role {
+    fn kind() -> u8 { OPTION_ROLE }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> Role fails { Error } { read_ref(ctx, name, ctx.interaction.data.resolved.roles)? }
+}
+impl OptionValue for Channel {
+    fn kind() -> u8 { OPTION_CHANNEL }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> Channel fails { Error } { read_ref(ctx, name, ctx.interaction.data.resolved.channels)? }
+}
+impl OptionValue for Attachment {
+    fn kind() -> u8 { OPTION_ATTACHMENT }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> Attachment fails { Error } { read_ref(ctx, name, ctx.interaction.data.resolved.attachments)? }
+}
+/// The ID of a user or role, whichever was mentioned.
+impl OptionValue for Snowflake {
+    fn kind() -> u8 { OPTION_MENTIONABLE }
+    fn required() -> bool { true }
+    fn read(ctx: Context, name: str) -> Snowflake fails { Error } { read_json<Snowflake>(ctx, name)? }
+}
+impl<T: OptionValue> OptionValue for Option<T> {
+    fn kind() -> u8 { T.kind() }
+    fn required() -> bool { false }
+    fn read(ctx: Context, name: str) -> Option<T> fails { Error } {
+        if raw_option(ctx, name) is .None { return .None }
+        .Some(T.read(ctx, name)?)
+    }
+}
+
+priv fn write_option(mut w: std.json.Writer, o: OptionSpec) {
+    w.object { mut j =>
+        j.field_u64("type", o.kind.to_u64())
+        j.field_str("name", o.name)
+        j.field_str("description", if o.description.is_empty() { o.name } else { o.description })
+        if o.required { j.field_bool("required", true) }
+        if o.autocomplete { j.field_bool("autocomplete", true) }
+        if !o.choices.is_empty() {
+            j.field_array("choices") { mut list =>
+                for c in o.choices {
+                    list.object { mut one =>
+                        one.field_str("name", c)
+                        // Number options take their choices as numbers.
+                        if o.kind == OPTION_STRING { one.field_str("value", c) } else {
+                            try { one.field_raw("value", c)? } catch { std.json.Bad { .. } => one.field_str("value", c) }
+                        }
+                    }
+                }
+            }
+        }
+        let (low, high) = if o.kind == OPTION_STRING { ("min_length", "max_length") } else { ("min_value", "max_value") }
+        if o.min is .Some(n) { j.field_i64(low, n) }
+        if o.max is .Some(n) { j.field_i64(high, n) }
+    }
+}
+
+/// Discord wants required options before optional ones.
+priv fn write_options(mut w: std.json.Writer, options: Vec<OptionSpec>) {
+    if options.is_empty() { return }
+    w.field_array("options") { mut list =>
+        for o in options { if o.required { write_option(mut list, o) } }
+        for o in options { if !o.required { write_option(mut list, o) } }
+    }
+}
+
+/// What the commands in `group` all need, which is all Discord can enforce on a group.
+priv fn shared_permissions(group: Vec<CommandSpec>) -> Permissions {
+    let bits = group[0].permissions.bits
+    for c in group { bits = bits & c.permissions.bits }
+    Permissions.of(bits)
+}
+
+priv fn write_limits(mut w: std.json.Writer, group: Vec<CommandSpec>, permissions: Permissions, global: bool) {
+    if permissions.bits != 0 { w.field("default_member_permissions", permissions) }
+    if group[0].nsfw { w.field_bool("nsfw", true) }
+    if !global { return }
+    let guild_only = true
+    let user_install = false
+    for c in group {
+        guild_only = guild_only && c.guild_only
+        user_install = user_install || c.user_install
+    }
+    if guild_only { w.field_array("contexts") { mut a => a.u64(0) } }
+    if user_install { w.field_array("integration_types") { mut a => { a.u64(0); a.u64(1) } } }
+}
+
+priv fn first_word(text: str) -> str { text.split(" ")[0].clone() }
+priv fn after_word(text: str) -> str {
+    let at = text.find(" ") catch { std.NotFound {} => return "" }
+    text[at + 1..text.len()].clone()
+}
+
+/// The commands under `prefix`, grouped by their next word. Each keeps only the rest of its name.
+priv fn grouped(specs: Vec<CommandSpec>) -> Vec<(str, Vec<CommandSpec>)> {
+    let out: Vec<(str, Vec<CommandSpec>)> = []
+    for spec in specs {
+        let head = if spec.kind == COMMAND_CHAT { first_word(spec.name) } else { spec.name.clone() }
+        let rest = spec.clone()
+        rest.name = if spec.kind == COMMAND_CHAT { after_word(spec.name) } else { "" }
+        let placed = false
+        for i in 0..out.len() {
+            // A user command may share its name with a slash command.
+            if out[i].0 == head && out[i].1[0].kind == spec.kind { out[i].1.push(rest.clone()); placed = true }
+        }
+        if !placed { out.push((head, [rest])) }
+    }
+    out
+}
+
+priv fn write_children(mut w: std.json.Writer, group: Vec<CommandSpec>) {
+    w.field_array("options") { mut list =>
+        for (name, inner) in grouped(group) {
+            list.object { mut j =>
+                let is_leaf = inner.len() == 1 && inner[0].name.is_empty()
+                j.field_u64("type", if is_leaf { OPTION_SUBCOMMAND.to_u64() } else { OPTION_GROUP.to_u64() })
+                j.field_str("name", name)
+                j.field_str("description", if is_leaf && !inner[0].description.is_empty() { inner[0].description } else { "$name commands" })
+                if is_leaf { write_options(mut j, inner[0].options) } else { write_children(mut j, inner) }
+            }
+        }
+    }
+}
+
+/// `specs` as the JSON Discord registers. `global` is false for one guild's commands.
+pub fn commands_json(specs: Vec<CommandSpec>, global: bool = true) -> str {
+    let w = std.json.Writer.new()
+    w.array { mut list =>
+        for (name, group) in grouped(specs) {
+            list.object { mut j =>
+                let is_leaf = group.len() == 1 && group[0].name.is_empty()
+                j.field_u64("type", group[0].kind.to_u64())
+                j.field_str("name", name)
+                if group[0].kind == COMMAND_CHAT {
+                    j.field_str("description", if is_leaf && !group[0].description.is_empty() { group[0].description } else { "$name commands" })
+                }
+                write_limits(mut j, group, shared_permissions(group), global)
+                if group[0].kind == COMMAND_CHAT { if is_leaf { write_options(mut j, group[0].options) } else { write_children(mut j, group) } }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Problems Discord would reject the whole list for, one line each.
+pub fn check_specs(specs: Vec<CommandSpec>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..specs.len() {
+        let s = specs[i].clone()
+        let depth = s.name.split(" ").len()
+        if s.kind == COMMAND_CHAT && depth > 3 { out.push("`${s.name}` is nested deeper than Discord's three levels") }
+        if s.options.len() > 25 { out.push("`${s.name}` has more than 25 options") }
+        for j in 0..specs.len() {
+            if j <= i || specs[j].kind != s.kind { continue }
+            if specs[j].name == s.name { out.push("two commands are called `${s.name}`") }
+        }
+        for j in 0..specs.len() {
+            if s.kind == COMMAND_CHAT && specs[j].kind == s.kind && specs[j].name.starts_with("${s.name} ") {
+                out.push("`${s.name}` cannot be both a command and a group")
+                break
+            }
+        }
+    }
+    if grouped(specs).len() > 100 { out.push("a bot can have at most 100 slash commands") }
+    out
+}

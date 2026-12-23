@@ -1,0 +1,145 @@
+/// Talking back to the gateway from any handler: presence, member lists, voice, stopping.
+namespace bloodycord
+
+/// Queues what the shards send, and knows how each one is doing. Handlers use the functions in
+/// `bloodycord.gateway` rather than these operations.
+pub service Gateway {
+    /// Says how many shards there are.
+    fn open(shards: u64)
+    fn shard_count() -> u64
+    /// Queues a gateway frame for `shard`.
+    fn push(shard: u64, frame: str)
+    /// Takes everything queued for `shard`.
+    fn take(shard: u64) -> Vec<str>
+    fn set_latency(shard: u64, ns: u64)
+    fn latency(shard: u64) -> u64
+    fn stop()
+    fn is_stopping() -> bool
+}
+
+priv struct ControlState { queues: Vec<Vec<str>>, latency: Vec<u64>, stopping: bool }
+
+priv fn open_control() -> std.sync.Mutex<ControlState> {
+    std.sync.Mutex.new(ControlState { queues: [], latency: [], stopping: false })
+}
+priv fn close_control(move m: std.sync.Mutex<ControlState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Gateway.Live: Gateway {
+    let state: std.sync.Mutex<ControlState> = open_control()
+    defer close_control(move state)
+    fn open(shards: u64) {
+        state.with { mut s =>
+            s.queues = [[] for _i in 0..shards]
+            s.latency = [0 for _i in 0..shards]
+            s.stopping = false
+        }
+    }
+    fn shard_count() -> u64 { state.with { mut s => s.queues.len() } }
+    fn push(shard: u64, frame: str) { state.with { mut s => if shard < s.queues.len() { s.queues[shard].push(frame.clone()) } } }
+    fn take(shard: u64) -> Vec<str> {
+        state.with { mut s => if shard < s.queues.len() { std.mem.take(mut s.queues[shard]) } else { [] } }
+    }
+    fn set_latency(shard: u64, ns: u64) { state.with { mut s => if shard < s.latency.len() { s.latency[shard] = ns } } }
+    fn latency(shard: u64) -> u64 { state.with { mut s => if shard < s.latency.len() { s.latency[shard] } else { 0 } } }
+    fn stop() { state.with { mut s => s.stopping = true } }
+    fn is_stopping() -> bool { state.with { mut s => s.stopping } }
+}
+
+pub const ACTIVITY_PLAYING: u8 = 0
+pub const ACTIVITY_STREAMING: u8 = 1
+pub const ACTIVITY_LISTENING: u8 = 2
+pub const ACTIVITY_WATCHING: u8 = 3
+pub const ACTIVITY_CUSTOM: u8 = 4
+pub const ACTIVITY_COMPETING: u8 = 5
+
+/// What shows under the bot's name.
+@derive(std.Eq)
+pub struct Presence {
+    /// `"online"`, `"idle"`, `"dnd"` or `"invisible"`.
+    pub status: str = "online",
+    /// The activity's text, or `""` for no activity.
+    pub text: str = "",
+    /// An `ACTIVITY_*` constant.
+    pub kind: u8 = ACTIVITY_CUSTOM,
+    /// Streaming only: a Twitch or YouTube address.
+    pub url: str = "",
+}
+
+/// A custom status reading `text`.
+pub fn Presence.saying(text: str) -> Presence { Presence { text: text.clone() } }
+pub fn Presence.playing(game: str) -> Presence { Presence { text: game.clone(), kind: ACTIVITY_PLAYING } }
+pub fn Presence.watching(what: str) -> Presence { Presence { text: what.clone(), kind: ACTIVITY_WATCHING } }
+pub fn Presence.listening_to(what: str) -> Presence { Presence { text: what.clone(), kind: ACTIVITY_LISTENING } }
+
+/// The `d` of a presence update.
+pub fn bloodycord.internal.presence_body(p: Presence) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_null("since")
+        o.field_array("activities") { mut list =>
+            if !p.text.is_empty() {
+                list.object { mut a =>
+                    // A custom status shows `state`; its name is never seen but has to be there.
+                    a.field_str("name", if p.kind == ACTIVITY_CUSTOM { "Custom Status" } else { p.text })
+                    a.field_u64("type", p.kind.to_u64())
+                    if p.kind == ACTIVITY_CUSTOM { a.field_str("state", p.text) }
+                    if !p.url.is_empty() { a.field_str("url", p.url) }
+                }
+            }
+        }
+        o.field_str("status", p.status)
+        o.field_bool("afk", false)
+    }
+    w.finish()
+}
+
+/// What a handler can ask of the gateway.
+namespace bloodycord.gateway
+
+/// Changes the bot's status on every shard.
+pub fn set_presence(presence: bloodycord.Presence) needs { bloodycord.Gateway } {
+    let frame = "{\"op\":3,\"d\":${bloodycord.internal.presence_body(presence)}}"
+    for shard in 0..bloodycord.Gateway.shard_count() { bloodycord.Gateway.push(shard, frame) }
+}
+
+/// The shard that handles `guild`.
+pub fn shard_of(guild: bloodycord.Snowflake) -> u64 needs { bloodycord.Gateway } {
+    (guild.value >> 22) % std.num.max(bloodycord.Gateway.shard_count(), 1)
+}
+
+/// Asks for members whose names start with `query` (`""` for all, which needs the members
+/// intent). They arrive in `Events.on_raw` as `GUILD_MEMBERS_CHUNK`.
+pub fn request_members(guild: bloodycord.Snowflake, query: str = "", limit: u64 = 0) needs { bloodycord.Gateway } {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_i64("op", bloodycord.OP_REQUEST_GUILD_MEMBERS)
+        o.field_object("d") { mut d =>
+            d.field_str("guild_id", "$guild")
+            d.field_str("query", query)
+            d.field_u64("limit", limit)
+        }
+    }
+    bloodycord.Gateway.push(shard_of(guild), w.finish())
+}
+
+/// Joins a voice channel, moves to it, or leaves with `.None`. This only sets the voice state:
+/// the library sends no audio.
+pub fn set_voice(guild: bloodycord.Snowflake, channel: Option<bloodycord.Snowflake>, self_mute: bool = false, self_deaf: bool = false) needs { bloodycord.Gateway } {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_i64("op", bloodycord.OP_VOICE_STATE_UPDATE)
+        o.field_object("d") { mut d =>
+            d.field_str("guild_id", "$guild")
+            d.field("channel_id", channel)
+            d.field_bool("self_mute", self_mute)
+            d.field_bool("self_deaf", self_deaf)
+        }
+    }
+    bloodycord.Gateway.push(shard_of(guild), w.finish())
+}
+
+/// Milliseconds between a shard's last heartbeat and Discord's answer. `0` before the first.
+pub fn latency_ms(shard: u64 = 0) -> u64 needs { bloodycord.Gateway } { bloodycord.Gateway.latency(shard) / 1_000_000 }
+
+/// Disconnects every shard, so `bloodycord.run` returns once running handlers finish.
+pub fn stop() needs { bloodycord.Gateway } { bloodycord.Gateway.stop() }

@@ -1,0 +1,38 @@
+/// Shows a Rich Presence card until Enter is pressed:
+/// `blood run presence.main -- YOUR_APPLICATION_ID`
+namespace presence
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodycord.rpc.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("Usage: presence APPLICATION_ID")
+            return 2
+        }
+        try { show(args[0])?; 0 } catch {
+            e => {
+                std.sys.Stdio.eprintln(std.text.show(e))
+                1
+            }
+        }
+    }
+}
+
+fn show(client_id: str) needs { bloodycord.rpc.Pipe, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { bloodycord.rpc.Error } {
+    let discord = bloodycord.rpc.connect(client_id)?
+    defer discord.close()
+    let name = match discord.user.clone() {
+        .Some(u) => u.display_name()
+        .None => "someone"
+    }
+    discord.set_activity(
+        bloodycord.rpc.Activity.new()
+            .with_details("Trying out bloodycord")
+            .with_state("Written in Blood")
+            .with_start_now()
+            .with_button("What is Blood?", "https://github.com/anomalyco/blood"),
+    )?
+    std.sys.Stdio.eprintln("Showing on $name's profile. Press Enter to stop.")
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line) ?? 0
+}
