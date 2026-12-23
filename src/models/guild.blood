@@ -83,9 +83,9 @@ pub struct Emoji {
     pub name: Option<str> = .None,
     pub animated: bool = false,
     @std.Json(omit_empty) pub roles: Vec<Snowflake> = [],
-    pub user: Option<User> = .None,
+    @std.Json(omit_empty) pub user: Option<User> = .None,
     pub managed: bool = false,
-    pub available: Option<bool> = .None,
+    @std.Json(omit_empty) pub available: Option<bool> = .None,
 }
 
 /// A plain Unicode emoji such as `"👍"`.
@@ -99,6 +99,20 @@ pub fn Emoji.mention(e: Emoji) -> str {
     let name = e.name.clone() ?? ""
     let mark = if e.animated { "a" } else { "" }
     if e.id is .Some(id) { "<$mark:$name:$id>" } else { name }
+}
+
+/// The address of the picture. `.None` for a Unicode emoji.
+pub fn Emoji.url(e: Emoji) -> Option<str> {
+    if e.id is .Some(id) { .Some("https://cdn.discordapp.com/emojis/$id.${if e.animated { "gif" } else { "png" }}") } else { .None }
+}
+
+/// Reads a custom emoji as people type it in a message: `<:name:id>` or `<a:name:id>`.
+pub fn Emoji.parse(text: str) -> Option<Emoji> {
+    if !text.starts_with("<") || !text.ends_with(">") { return .None }
+    let parts = text.split(":")
+    if parts.len() != 3 || (parts[0] != "<" && parts[0] != "<a") || parts[1].is_empty() { return .None }
+    let .Ok(id) = try Snowflake.parse(parts[2].replace(">", "")) else { return .None }
+    .Some(Emoji { id: .Some(id), name: .Some(parts[1].clone()), animated: parts[0] == "<a" })
 }
 
 @derive(std.Json, std.Eq)
@@ -165,13 +179,115 @@ pub struct Guild {
 }
 
 /// The address of the server icon, if it has one.
-pub fn Guild.icon_url(g: Guild) -> Option<str> {
-    if g.icon is .Some(hash) { .Some(cdn_image("icons/${g.id}/$hash", hash)) } else { .None }
+pub fn Guild.icon_url(g: Guild, size: u64 = 0) -> Option<str> {
+    if g.icon is .Some(hash) { .Some(cdn_image("icons/${g.id}/$hash", hash, size)) } else { .None }
+}
+
+/// The address of the server banner, if it has one.
+pub fn Guild.banner_url(g: Guild, size: u64 = 0) -> Option<str> {
+    if g.banner is .Some(hash) { .Some(cdn_image("banners/${g.id}/$hash", hash, size)) } else { .None }
 }
 
 /// The role with this ID, if the guild has it.
 pub fn Guild.role(g: Guild, id: Snowflake) -> Option<Role> {
     for role in g.roles { if role.id == id { return .Some(role.clone()) } }
+    .None
+}
+
+priv const EVERYTHING: Permissions = Permissions { bits: 0xFFFF_FFFF_FFFF_FFFF }
+
+/// What `member` may do in the server as a whole, before a channel changes it. `g` needs its
+/// roles, as the cache has them.
+pub fn Guild.permissions_of(g: Guild, member: Member) -> Permissions {
+    let id = if member.user is .Some(user) { user.id } else { Snowflake {} }
+    if id == g.owner_id && id.is_set() { return EVERYTHING }
+    let bits: u64 = 0
+    // The role with the guild's own ID is @everyone.
+    for role in g.roles { if role.id == g.id || member.has_role(role.id) { bits = bits | role.permissions.bits } }
+    if (bits & ADMINISTRATOR) != 0 { EVERYTHING } else { Permissions { bits } }
+}
+
+/// What `member` may do in `channel`. A thread goes by the channel it is in.
+pub fn Guild.permissions_in(g: Guild, member: Member, channel: Channel) -> Permissions {
+    let base = g.permissions_of(member)
+    if base == EVERYTHING { return base }
+    let place = channel.clone()
+    if channel.is_thread() { for c in g.channels { if channel.parent_id == .Some(c.id) { place = c.clone() } } }
+    let id = if member.user is .Some(user) { user.id } else { Snowflake {} }
+    // @everyone first, then the roles together, then the member: each may undo the one before.
+    let bits = base.bits
+    for o in place.permission_overwrites { if o.kind == 0 && o.id == g.id { bits = (bits & ~o.deny.bits) | o.allow.bits } }
+    let allow: u64 = 0
+    let deny: u64 = 0
+    for o in place.permission_overwrites {
+        if o.kind == 0 && o.id != g.id && member.has_role(o.id) {
+            allow = allow | o.allow.bits
+            deny = deny | o.deny.bits
+        }
+    }
+    bits = (bits & ~deny) | allow
+    for o in place.permission_overwrites { if o.kind == 1 && o.id == id { bits = (bits & ~o.deny.bits) | o.allow.bits } }
+    Permissions { bits }
+}
+
+/// The position of the member's highest role; `0` with none but @everyone.
+priv fn top_position(g: Guild, member: Member) -> i64 {
+    let top: i64 = 0
+    for role in g.roles { if member.has_role(role.id) { top = std.num.max(top, role.position) } }
+    top
+}
+
+/// Whether `above` stands higher than `below`, as Discord wants before one may kick the other. The
+/// owner stands above everyone.
+pub fn Guild.outranks(g: Guild, above: Member, below: Member) -> bool {
+    if below.user is .Some(user) { if user.id == g.owner_id { return false } }
+    if above.user is .Some(user) { if user.id == g.owner_id { return true } }
+    top_position(g, above) > top_position(g, below)
+}
+
+pub const AUDIT_CHANNEL_CREATE: u64 = 10
+pub const AUDIT_CHANNEL_UPDATE: u64 = 11
+pub const AUDIT_CHANNEL_DELETE: u64 = 12
+pub const AUDIT_MEMBER_KICK: u64 = 20
+pub const AUDIT_MEMBER_PRUNE: u64 = 21
+pub const AUDIT_MEMBER_BAN: u64 = 22
+pub const AUDIT_MEMBER_UNBAN: u64 = 23
+pub const AUDIT_MEMBER_UPDATE: u64 = 24
+pub const AUDIT_MEMBER_ROLES: u64 = 25
+pub const AUDIT_BOT_ADD: u64 = 28
+pub const AUDIT_ROLE_CREATE: u64 = 30
+pub const AUDIT_ROLE_UPDATE: u64 = 31
+pub const AUDIT_ROLE_DELETE: u64 = 32
+pub const AUDIT_INVITE_CREATE: u64 = 40
+pub const AUDIT_INVITE_DELETE: u64 = 42
+pub const AUDIT_MESSAGE_DELETE: u64 = 72
+
+/// One thing someone did to the server.
+@derive(std.Json, std.Eq)
+pub struct AuditEntry {
+    pub id: Snowflake,
+    /// Who did it.
+    pub user_id: Option<Snowflake> = .None,
+    /// Who or what it was done to.
+    pub target_id: Option<Snowflake> = .None,
+    /// An `AUDIT_*` constant, or one of Discord's others.
+    pub action_type: u64 = 0,
+    pub reason: Option<str> = .None,
+    /// What changed, as JSON: its shape depends on the action.
+    @std.Json(raw) pub changes: str = "null",
+    @std.Json(raw) pub options: str = "null",
+}
+
+/// Part of a server's audit log, newest first, with the users it mentions.
+@derive(std.Json, std.Eq)
+pub struct AuditLog {
+    @std.Json(rename: "audit_log_entries") pub entries: Vec<AuditEntry> = [],
+    pub users: Vec<User> = [],
+}
+
+/// Who did `entry`.
+pub fn AuditLog.author(log: AuditLog, entry: AuditEntry) -> Option<User> {
+    for user in log.users { if entry.user_id == .Some(user.id) { return .Some(user.clone()) } }
     .None
 }
 

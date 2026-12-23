@@ -26,6 +26,12 @@ pub fn Snowflake.is_set(id: Snowflake) -> bool { id.value != 0 }
 /// When Discord made this ID, in Unix milliseconds.
 pub fn Snowflake.created_ms(id: Snowflake) -> u64 { (id.value >> 22) + DISCORD_EPOCH_MS }
 
+/// Text that shows a moment in everyone's own time zone. `style` is one of Discord's letters, such
+/// as `"R"` for "3 hours ago" or `"D"` for the date; `""` is the date and time.
+pub fn time_tag(unix_seconds: u64, style: str = "") -> str {
+    if style.is_empty() { "<t:$unix_seconds>" } else { "<t:$unix_seconds:$style>" }
+}
+
 impl std.Show for Snowflake {
     fn show(x: Self, mut s: str) { s.push_u64(x.value) }
 }

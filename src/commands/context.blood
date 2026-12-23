@@ -2,7 +2,7 @@
 namespace bloodycord
 
 /// A suggestion in autocomplete, or a fixed choice of an option.
-@derive(std.Json, std.Eq)
+@derive(std.Json, std.Eq, std.Show)
 pub struct Choice { pub name: str, pub value: str }
 
 /// Whether Discord has had its answer yet. It wants one within three seconds.
@@ -43,6 +43,8 @@ pub fn Context.user(c: Context) -> User {
 /// The same person as a guild member, with roles and permissions. `.None` in DMs.
 pub fn Context.member(c: Context) -> Option<Member> { c.interaction.member.clone() }
 pub fn Context.guild_id(c: Context) -> Option<Snowflake> { c.interaction.guild_id }
+/// The guild this happened in, from the cache. `.None` in DMs.
+pub fn Context.guild(c: Context) -> Option<Guild> needs { Cache } { if c.guild_id() is .Some(id) { Cache.guild(id) } else { .None } }
 pub fn Context.channel_id(c: Context) -> Snowflake { c.interaction.channel_id ?? Snowflake {} }
 /// The language of the person's Discord app, such as `"en-GB"`.
 pub fn Context.locale(c: Context) -> str { c.interaction.locale.clone() ?? "en-US" }

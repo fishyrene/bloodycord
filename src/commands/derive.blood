@@ -16,7 +16,12 @@ pub trait command {}
 /// On an operation: `@bloodycord.options(text: "What to say")` describes its options.
 pub trait options {}
 
+/// On an operation: `@bloodycord.localize(ru: "...", pt_BR: "...")` is the description in other
+/// languages. The names are Discord's locales, with `_` for `-`.
+pub trait localize {}
+
 /// On an operation: `@bloodycord.choices(size: "small|medium|large")` limits an option to a list.
+/// `"Small one=small|Large one=large"` shows people other words than the handler gets.
 pub trait choices {}
 
 /// On an operation: `@bloodycord.limits(count: "1..10")` bounds a number, or a string's length.
@@ -26,8 +31,11 @@ pub trait limits {}
 /// people type.
 pub trait autocomplete {}
 
-pub fn bloodycord.internal.new_spec(name: str, description: str) -> CommandSpec {
-    CommandSpec { name: name.clone(), description: description.clone() }
+pub fn bloodycord.internal.new_spec(name: str, description: str, category: str) -> CommandSpec {
+    CommandSpec { name: name.clone(), description: description.clone(), category: category.clone() }
+}
+pub fn bloodycord.internal.add_description(mut c: CommandSpec, locale: str, text: str) {
+    c.descriptions.push((locale.clone(), text.clone()))
 }
 pub fn bloodycord.internal.set_flag(mut c: CommandSpec, key: str) {
     match key {
@@ -49,7 +57,7 @@ pub fn bloodycord.internal.set_number(mut c: CommandSpec, key: str, value: u64) 
 }
 pub fn bloodycord.internal.add_option<T: OptionValue>(mut c: CommandSpec, name: str, description: str, choice_list: str, range: str, completes: bool) {
     let o = OptionSpec { name: name.clone(), kind: T.kind(), required: T.required(), description: description.clone(), autocomplete: completes }
-    if !choice_list.is_empty() { o.choices = [c.trim() for c in choice_list.split("|")] }
+    if !choice_list.is_empty() { o.choices = [read_choice(c) for c in choice_list.split("|")] }
     let (min, max) = parse_range(range)
     o.min = min
     o.max = max
@@ -60,6 +68,30 @@ pub fn bloodycord.internal.read_option<T: OptionValue>(ctx: Context, name: str) 
 /// What `dispatch` matches on: right-click commands get a mark, as they may share a name.
 pub fn bloodycord.internal.command_key(ctx: Context) -> str { "${ctx.interaction.data.kind}:${ctx.command}" }
 
+/// `"small"` or `"Small one=small"`.
+priv fn read_choice(text: str) -> Choice {
+    let at = text.find("=") catch { std.NotFound {} => return Choice { name: text.trim(), value: text.trim() } }
+    Choice { name: text[0..at].trim(), value: text[at + 1..text.len()].trim() }
+}
+
+/// The languages Discord has.
+priv const LOCALES: [str; 32] = [
+    "id", "da", "de", "en-GB", "en-US", "es-ES", "es-419", "fr", "hr", "it", "lt", "hu", "nl", "no", "pl", "pt-BR",
+    "ro", "fi", "sv-SE", "vi", "tr", "cs", "el", "bg", "ru", "uk", "hi", "th", "zh-CN", "ja", "zh-TW", "ko",
+]
+
+priv fn is_locale(name: str) -> bool {
+    for known in LOCALES { if known == name { return true } }
+    false
+}
+
+/// Discord counts characters, not bytes.
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
 /// `"1..10"`, `"1.."` or `"..10"` as bounds.
 priv fn parse_range(range: str) -> (Option<i64>, Option<i64>) {
     let at = range.find("..") catch { std.NotFound {} => return (.None, .None) }
@@ -68,8 +100,8 @@ priv fn parse_range(range: str) -> (Option<i64>, Option<i64>) {
 
 @deriver(derive_commands,
     outputs: ["layer {T}.Set"],
-    uses: [command, options, choices, limits, autocomplete, Context, CommandSpec, CommandSet, std.Vec,
-        bloodycord.internal.new_spec, bloodycord.internal.set_flag, bloodycord.internal.set_number,
+    uses: [command, options, localize, choices, limits, autocomplete, Context, CommandSpec, CommandSet, std.Vec,
+        bloodycord.internal.new_spec, bloodycord.internal.add_description, bloodycord.internal.set_flag, bloodycord.internal.set_number,
         bloodycord.internal.add_option, bloodycord.internal.push_spec,
         bloodycord.internal.read_option, bloodycord.internal.command_key],
 )
@@ -85,7 +117,7 @@ priv fn parse_range(range: str) -> (Option<i64>, Option<i64>) {
 /// ```
 pub trait Commands {}
 
-priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
 
 priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
     std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
@@ -106,6 +138,7 @@ priv struct OpNotes {
     flags: Vec<str> = [],
     numbers: Vec<(str, u64)> = [],
     help: Vec<(str, str)> = [],
+    descriptions: Vec<(str, str)> = [],
     choices: Vec<(str, str)> = [],
     limits: Vec<(str, str)> = [],
     completes: Vec<str> = [],
@@ -117,7 +150,7 @@ priv fn note_of(list: Vec<(str, str)>, key: str) -> str {
 }
 
 priv fn permission_bits(op: str, names: str) -> u64 fails { std.meta.Refused } {
-    let p = Permissions.parse(names) catch { e => fail refuse(op, "$e") }
+    let p = Permissions.parse(names) catch { e => fail refused(op, "$e") }
     p.bits
 }
 
@@ -130,31 +163,32 @@ priv fn read_command_arg(mut n: OpNotes, op: str, key: str, value: std.meta.Attr
             "group" => n.group = value.clone()
             "kind" => {
                 if value == "user" { n.kind = COMMAND_USER } else if value == "message" { n.kind = COMMAND_MESSAGE } else if value != "chat" {
-                    fail refuse(op, "`kind` is \"chat\", \"user\" or \"message\"")
+                    fail refused(op, "`kind` is \"chat\", \"user\" or \"message\"")
                 }
             }
             "permissions" | "bot_permissions" => n.numbers.push((key.clone(), permission_bits(op, value)?))
-            _ => fail refuse(op, "`@bloodycord.command` has no text setting `$key`")
+            _ => fail refused(op, "`@bloodycord.command` has no text setting `$key`")
         }
         std.meta.AttrValue.Bool { value } => {
             if key != "guild_only" && key != "owner_only" && key != "nsfw" && key != "user_install" {
-                fail refuse(op, "`@bloodycord.command` has no setting `$key` that is true or false")
+                fail refused(op, "`@bloodycord.command` has no setting `$key` that is true or false")
             }
             if value { n.flags.push(key.clone()) }
         }
         std.meta.AttrValue.Int { value } => {
-            if key != "cooldown" { fail refuse(op, "`@bloodycord.command` has no number setting `$key`") }
+            if key != "cooldown" { fail refused(op, "`@bloodycord.command` has no number setting `$key`") }
             n.numbers.push((key.clone(), value.to_u64()))
         }
-        _ => fail refuse(op, "`$key` cannot hold that")
+        _ => fail refused(op, "`$key` cannot hold that")
     }
 }
 
 priv fn build_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
-    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refuse("", "`@derive(bloodycord.Commands)` goes on a service") }
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refused("", "`@derive(bloodycord.Commands)` goes on a service") }
     let a_command = std.meta.declared_use(s, "bloodycord.command")?
     let a_options = std.meta.declared_use(s, "bloodycord.options")?
+    let a_localize = std.meta.declared_use(s, "bloodycord.localize")?
     let a_choices = std.meta.declared_use(s, "bloodycord.choices")?
     let a_limits = std.meta.declared_use(s, "bloodycord.limits")?
     let a_complete = std.meta.declared_use(s, "bloodycord.autocomplete")?
@@ -162,6 +196,7 @@ priv fn build_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let d_vec = std.meta.declared_use(s, "std.Vec")?
     let d_set = std.meta.declared_use(s, "bloodycord.CommandSet")?
     let f_new = std.meta.declared_use(s, "bloodycord.internal.new_spec")?
+    let f_describe = std.meta.declared_use(s, "bloodycord.internal.add_description")?
     let f_flag = std.meta.declared_use(s, "bloodycord.internal.set_flag")?
     let f_number = std.meta.declared_use(s, "bloodycord.internal.set_number")?
     let f_option = std.meta.declared_use(s, "bloodycord.internal.add_option")?
@@ -175,6 +210,8 @@ priv fn build_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
     let set_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: d_set, args: [] })
 
+    let path_parts = info.name.split(".")
+    let category = path_parts[path_parts.len() - 1].clone()
     let stmts: Vec<std.meta.Expr> = []
     let arms: Vec<std.meta.MatchArm> = []
     for op in ops {
@@ -183,29 +220,44 @@ priv fn build_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         for a in op.attrs {
             for arg in a.args {
                 if a.by.id == a_command.id { read_command_arg(mut n, op_name, arg.key, arg.value)?; continue }
+                if a.by.id == a_localize.id {
+                    let std.meta.AttrValue.Str { value } = arg.value else { fail refused(op_name, "`${arg.key}` wants text here") }
+                    let locale = arg.key.replace("_", "-")
+                    if !is_locale(locale) { fail refused(op_name, "Discord has no language `$locale`") }
+                    if count_chars(value) > 100 { fail refused(op_name, "the `$locale` description is longer than Discord's 100 characters") }
+                    n.descriptions.push((locale, value.clone()))
+                    continue
+                }
                 let is_param = false
                 for i in 1..op.sig.params.len() { if op.sig.params[i].name == arg.key { is_param = true } }
                 let is_ours = a.by.id == a_options.id || a.by.id == a_choices.id || a.by.id == a_limits.id || a.by.id == a_complete.id
                 if !is_ours { continue }
-                if !is_param { fail refuse(op_name, "`${arg.key}` is not an option of this command") }
+                if !is_param { fail refused(op_name, "`${arg.key}` is not an option of this command") }
                 if a.by.id == a_complete.id { n.completes.push(arg.key.clone()); continue }
-                let std.meta.AttrValue.Str { value } = arg.value else { fail refuse(op_name, "`${arg.key}` wants text here") }
+                let std.meta.AttrValue.Str { value } = arg.value else { fail refused(op_name, "`${arg.key}` wants text here") }
                 let pair = (arg.key.clone(), value.clone())
                 if a.by.id == a_options.id { n.help.push(pair) } else if a.by.id == a_choices.id { n.choices.push(pair) } else { n.limits.push(pair) }
             }
         }
-        if op.sig.params.len() == 0 { fail refuse(op_name, "a command takes `mut ctx: bloodycord.Context` first") }
-        if n.kind != COMMAND_CHAT && op.sig.params.len() > 1 { fail refuse(op_name, "a right-click command has no options: use `ctx.target_user()` or `ctx.target_message()`") }
-        if n.kind == COMMAND_CHAT && n.description.is_empty() { fail refuse(op_name, "Discord wants a description: add a `///` comment") }
-        if n.description.len() > 100 { fail refuse(op_name, "the description is longer than Discord's 100 characters") }
-        if n.name.len() > 32 { fail refuse(op_name, "the name is longer than Discord's 32 characters") }
+        if op.sig.params.len() == 0 { fail refused(op_name, "a command takes `mut ctx: bloodycord.Context` first") }
+        if n.kind != COMMAND_CHAT && op.sig.params.len() > 1 { fail refused(op_name, "a right-click command has no options: use `ctx.target_user()` or `ctx.target_message()`") }
+        if n.kind == COMMAND_CHAT && n.description.is_empty() { fail refused(op_name, "Discord wants a description: add a `///` comment") }
+        if count_chars(n.description) > 100 { fail refused(op_name, "the description is longer than Discord's 100 characters") }
+        if count_chars(n.name) > 32 { fail refused(op_name, "the name is longer than Discord's 32 characters") }
         let path = if n.group.is_empty() { n.name.clone() } else { "${n.group} ${n.name}" }
 
         let a1 = text_arg(mut b, path)
         let a2 = text_arg(mut b, if n.kind == COMMAND_CHAT { n.description } else { "" })
-        let made = call(mut b, f_new, [], [a1, a2])
+        let a3 = text_arg(mut b, category)
+        let made = call(mut b, f_new, [], [a1, a2, a3])
         let inner: Vec<std.meta.Expr> = []
         if n.kind != COMMAND_CHAT { n.numbers.push(("kind", n.kind.to_u64())) }
+        for (locale, words) in n.descriptions {
+            let spec = std.meta.local(mut b, "spec")
+            let locale_arg = text_arg(mut b, locale)
+            let words_arg = text_arg(mut b, words)
+            inner.push(call(mut b, f_describe, [], [std.meta.inout_arg(spec), locale_arg, words_arg]))
+        }
         for flag in n.flags {
             let spec = std.meta.local(mut b, "spec")
             let key = text_arg(mut b, flag)

@@ -11,7 +11,8 @@ pub struct OptionSpec {
     pub kind: u8,
     pub required: bool,
     pub description: str = "",
-    pub choices: Vec<str> = [],
+    /// What people see, and the value the handler gets. Discord takes a number's value as text here.
+    pub choices: Vec<Choice> = [],
     /// Bounds: a number's value, or a string's length.
     pub min: Option<i64> = .None,
     pub max: Option<i64> = .None,
@@ -24,6 +25,10 @@ pub struct CommandSpec {
     /// What people type, such as `"ping"` or `"admin kick"`.
     pub name: str,
     pub description: str = "",
+    /// The description in other languages, as `("ru", "...")`.
+    pub descriptions: Vec<(str, str)> = [],
+    /// The service the command comes from, such as `"Fun"`. A `/help` can group by it.
+    pub category: str = "",
     pub kind: u8 = COMMAND_CHAT,
     pub guild_only: bool = false,
     pub owner_only: bool = false,
@@ -46,6 +51,25 @@ pub service CommandSet {
     /// Runs the command `ctx` names. `false` when there is no such command.
     fn dispatch(mut ctx: Context) -> bool fails { Error }
 }
+
+/// Remembers what `bloodycord.run` registered.
+pub service Registry {
+    fn remember(specs: Vec<CommandSpec>)
+    fn all() -> Vec<CommandSpec>
+}
+
+priv fn open_specs() -> std.sync.Mutex<Vec<CommandSpec>> { std.sync.Mutex.new([]) }
+priv fn close_specs(move m: std.sync.Mutex<Vec<CommandSpec>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Registry.Live: Registry {
+    let kept: std.sync.Mutex<Vec<CommandSpec>> = open_specs()
+    defer close_specs(move kept)
+    fn remember(specs: Vec<CommandSpec>) { kept.with { mut s => s = specs.clone() } }
+    fn all() -> Vec<CommandSpec> { kept.with { mut s => s.clone() } }
+}
+
+/// Every command the running bot has, for a `/help`.
+pub fn commands() -> Vec<CommandSpec> needs { Registry } { Registry.all() }
 
 /// No commands: what every stack of sets starts from.
 pub layer CommandSet.None: CommandSet {
@@ -153,10 +177,10 @@ priv fn write_option(mut w: std.json.Writer, o: OptionSpec) {
             j.field_array("choices") { mut list =>
                 for c in o.choices {
                     list.object { mut one =>
-                        one.field_str("name", c)
+                        one.field_str("name", c.name)
                         // Number options take their choices as numbers.
-                        if o.kind == OPTION_STRING { one.field_str("value", c) } else {
-                            try { one.field_raw("value", c)? } catch { std.json.Bad { .. } => one.field_str("value", c) }
+                        if o.kind == OPTION_STRING { one.field_str("value", c.value) } else {
+                            try { one.field_raw("value", c.value)? } catch { std.json.Bad { .. } => one.field_str("value", c.value) }
                         }
                     }
                 }
@@ -198,6 +222,11 @@ priv fn write_limits(mut w: std.json.Writer, group: Vec<CommandSpec>, permission
     if user_install { w.field_array("integration_types") { mut a => { a.u64(0); a.u64(1) } } }
 }
 
+priv fn write_descriptions(mut w: std.json.Writer, c: CommandSpec) {
+    if c.descriptions.is_empty() { return }
+    w.field_object("description_localizations") { mut o => for (locale, text) in c.descriptions { o.field_str(locale, text) } }
+}
+
 priv fn first_word(text: str) -> str { text.split(" ")[0].clone() }
 priv fn after_word(text: str) -> str {
     let at = text.find(" ") catch { std.NotFound {} => return "" }
@@ -229,7 +258,10 @@ priv fn write_children(mut w: std.json.Writer, group: Vec<CommandSpec>) {
                 j.field_u64("type", if is_leaf { OPTION_SUBCOMMAND.to_u64() } else { OPTION_GROUP.to_u64() })
                 j.field_str("name", name)
                 j.field_str("description", if is_leaf && !inner[0].description.is_empty() { inner[0].description } else { "$name commands" })
-                if is_leaf { write_options(mut j, inner[0].options) } else { write_children(mut j, inner) }
+                if is_leaf {
+                    write_descriptions(mut j, inner[0])
+                    write_options(mut j, inner[0].options)
+                } else { write_children(mut j, inner) }
             }
         }
     }
@@ -246,6 +278,7 @@ pub fn commands_json(specs: Vec<CommandSpec>, global: bool = true) -> str {
                 j.field_str("name", name)
                 if group[0].kind == COMMAND_CHAT {
                     j.field_str("description", if is_leaf && !group[0].description.is_empty() { group[0].description } else { "$name commands" })
+                    if is_leaf { write_descriptions(mut j, group[0]) }
                 }
                 write_limits(mut j, group, shared_permissions(group), global)
                 if group[0].kind == COMMAND_CHAT { if is_leaf { write_options(mut j, group[0].options) } else { write_children(mut j, group) } }

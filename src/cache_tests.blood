@@ -1,0 +1,91 @@
+namespace bloodycord
+
+/// What `x` holds, or a failed test.
+priv fn need<T: std.Clone>(x: Option<T>) -> T fails { Error } { x.clone() ?? fail .Invalid { why: "nothing here" } }
+
+priv const READY_EVENT: str = "{\"user\":{\"id\":\"9\",\"username\":\"bot\"},\"session_id\":\"s\",\"resume_gateway_url\":\"r\",\"guilds\":[{\"id\":\"1\",\"unavailable\":true}]}"
+priv const GUILD_EVENT: str = "{\"id\":\"1\",\"name\":\"home\",\"owner_id\":\"5\",\"member_count\":3,\"channels\":[{\"id\":\"20\",\"type\":0,\"permission_overwrites\":[{\"id\":\"1\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"},{\"id\":\"7\",\"type\":1,\"allow\":\"2048\",\"deny\":\"0\"}]}],\"threads\":[{\"id\":\"21\",\"type\":11,\"parent_id\":\"20\"}],\"roles\":[{\"id\":\"1\",\"name\":\"@everyone\",\"permissions\":\"3072\"},{\"id\":\"30\",\"name\":\"mod\",\"position\":2,\"permissions\":\"2\"},{\"id\":\"31\",\"name\":\"admin\",\"position\":3,\"permissions\":\"8\"}],\"members\":[{\"user\":{\"id\":\"9\"},\"roles\":[\"30\"]},{\"user\":{\"id\":\"7\"},\"nick\":\"old\",\"roles\":[]}],\"voice_states\":[{\"user_id\":\"7\",\"channel_id\":\"22\"}]}"
+
+test "the cache keeps itself, voice states and nobody else by default" {
+    provide { Cache.Live } {
+        let _ = Cache.apply("READY", READY_EVENT)?
+        let _ = Cache.apply("GUILD_CREATE", GUILD_EVENT)?
+        assert Cache.counts() == CacheCounts { guilds: 1, channels: 1, members: 3 }
+        assert Cache.member(Snowflake.new(1), Snowflake.new(9)) is .Some(_)
+        assert Cache.member(Snowflake.new(1), Snowflake.new(7)) is .None
+        assert need(Cache.voice_state(Snowflake.new(1), Snowflake.new(7)))?.channel_id == .Some(Snowflake.new(22))
+        let _ = Cache.apply("VOICE_STATE_UPDATE", "{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":null}")?
+        assert Cache.voice_state(Snowflake.new(1), Snowflake.new(7)) is .None
+        let _ = Cache.apply("MESSAGE_CREATE", "{\"id\":\"50\",\"channel_id\":\"20\",\"content\":\"hi\",\"author\":{\"id\":\"7\"}}")?
+        assert Cache.message(Snowflake.new(50)) is .None
+    }
+}
+
+test "members and messages come back as they were before" {
+    provide { Cache.With(CacheConfig { messages: 2, members: true }) } {
+        let _ = Cache.apply("READY", READY_EVENT)?
+        let _ = Cache.apply("GUILD_CREATE", GUILD_EVENT)?
+        let changed = Cache.apply("GUILD_MEMBER_UPDATE", "{\"guild_id\":\"1\",\"user\":{\"id\":\"7\"},\"nick\":\"new\",\"roles\":[]}")?
+        assert need(changed.member)?.nick == .Some("old")
+        assert need(Cache.member(Snowflake.new(1), Snowflake.new(7)))?.nick == .Some("new")
+        let _ = Cache.apply("GUILD_MEMBERS_CHUNK", "{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"8\"},\"roles\":[]}]}")?
+        assert Cache.member(Snowflake.new(1), Snowflake.new(8)) is .Some(_)
+        let left = Cache.apply("GUILD_MEMBER_REMOVE", "{\"guild_id\":\"1\",\"user\":{\"id\":\"7\"}}")?
+        assert need(left.member)?.nick == .Some("new")
+        assert Cache.member(Snowflake.new(1), Snowflake.new(7)) is .None
+        assert need(Cache.guild(Snowflake.new(1)))?.member_count == .Some(2)
+
+        for id in 50..53 {
+            let _ = Cache.apply("MESSAGE_CREATE", "{\"id\":\"$id\",\"channel_id\":\"20\",\"guild_id\":\"1\",\"content\":\"m$id\",\"author\":{\"id\":\"6\"},\"member\":{\"roles\":[\"30\"]}}")?
+        }
+        assert Cache.message(Snowflake.new(50)) is .None
+        assert need(Cache.member(Snowflake.new(1), Snowflake.new(6)))?.has_role(Snowflake.new(30))
+        let edit = Cache.apply("MESSAGE_UPDATE", "{\"id\":\"51\",\"channel_id\":\"20\",\"content\":\"edited\",\"author\":{\"id\":\"6\"}}")?
+        assert need(edit.message)?.content == "m51"
+        // Only part of a message: the whole one stays.
+        let _ = Cache.apply("MESSAGE_UPDATE", "{\"id\":\"51\",\"channel_id\":\"20\"}")?
+        let gone = Cache.apply("MESSAGE_DELETE", "{\"id\":\"51\",\"channel_id\":\"20\"}")?
+        assert need(gone.message)?.content == "edited"
+        let _ = Cache.apply("MESSAGE_DELETE_BULK", "{\"ids\":[\"52\"],\"channel_id\":\"20\"}")?
+        assert Cache.message(Snowflake.new(52)) is .None
+        assert need(Cache.apply("GUILD_DELETE", "{\"id\":\"1\"}")?.guild)?.name == "home"
+        assert Cache.guild(Snowflake.new(1)) is .None
+    }
+}
+
+test "permissions follow roles, overwrites, threads and the owner" {
+    let guild = bloodycord.internal.decode<Guild>("test", GUILD_EVENT)?
+    let plain = guild.members[1].clone()
+    let bot = guild.members[0].clone()
+    let owner = Member { user: .Some(User { id: Snowflake.new(5) }) }
+    let admin = Member { user: .Some(User { id: Snowflake.new(6) }), roles: [Snowflake.new(31)] }
+    let stranger = Member { user: .Some(User { id: Snowflake.new(8) }) }
+    assert guild.permissions_of(bot).bits == 3074
+    assert guild.permissions_of(owner).allows(BAN_MEMBERS) && guild.permissions_of(admin).allows(BAN_MEMBERS)
+    let channel = guild.channels[0].clone()
+    assert !guild.permissions_in(stranger, channel).allows(SEND_MESSAGES)
+    assert guild.permissions_in(stranger, channel).allows(VIEW_CHANNEL)
+    assert guild.permissions_in(plain, channel).allows(SEND_MESSAGES)
+    assert !guild.permissions_in(stranger, guild.threads[0]).allows(SEND_MESSAGES)
+    assert guild.permissions_in(admin, channel).allows(SEND_MESSAGES)
+    assert guild.outranks(admin, bot) && !guild.outranks(bot, admin) && !guild.outranks(bot, bot)
+    assert guild.outranks(owner, admin) && !guild.outranks(admin, owner)
+}
+
+test "images, tags and emoji as people type them" {
+    let user = User { id: Snowflake.new(7), username: "ada", discriminator: "0", avatar: .Some("a_b") }
+    assert user.tag() == "ada" && user.avatar_url(512) == "https://cdn.discordapp.com/avatars/7/a_b.gif?size=512"
+    assert User { id: Snowflake.new(7), username: "bot", discriminator: "0042" }.tag() == "bot#0042"
+    let member = Member { user: .Some(user), avatar: .Some("c") }
+    assert member.avatar_url(Snowflake.new(1)) == "https://cdn.discordapp.com/guilds/1/users/7/avatars/c.png"
+    let emoji = need(Emoji.parse("<a:wave:12>"))?
+    assert emoji.animated && emoji.mention() == "<a:wave:12>" && emoji.url() == .Some("https://cdn.discordapp.com/emojis/12.gif")
+    assert Emoji.parse("<:wave:x>") is .None && Emoji.parse("wave") is .None && Emoji.parse("<b:w:1>") is .None
+    assert time_tag(60) == "<t:60>" && time_tag(60, "R") == "<t:60:R>"
+}
+
+test "a team's people own its application, all but those who only read" {
+    let app = bloodycord.internal.decode<bloodycord.applications.Application>("test", "{\"id\":\"1\",\"owner\":{\"id\":\"99\"},\"team\":{\"id\":\"99\",\"owner_user_id\":\"2\",\"members\":[{\"user\":{\"id\":\"2\"},\"membership_state\":2,\"role\":\"\"},{\"user\":{\"id\":\"3\"},\"membership_state\":2,\"role\":\"developer\"},{\"user\":{\"id\":\"4\"},\"membership_state\":2,\"role\":\"read_only\"},{\"user\":{\"id\":\"5\"},\"membership_state\":1,\"role\":\"admin\"}]}}")?
+    assert app.owner_ids() == [Snowflake.new(2), Snowflake.new(3)]
+    assert bloodycord.applications.invite_url(app.id, Permissions.of(8)).contains("client_id=1&permissions=8&")
+}

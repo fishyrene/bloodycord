@@ -50,6 +50,8 @@ priv struct Session {
     last_beat_ns: u64 = 0,
     awaiting_ack: bool = false,
     latency_ns: u64 = 0,
+    /// Guilds the bot is in that Discord has yet to send.
+    awaited: Set<Snowflake> = Set.new(),
 }
 
 @derive(std.Eq, std.Show)
@@ -171,6 +173,29 @@ priv fn session_receive(mut s: Session, text: str, now: u64, jitter: u64) -> Vec
     }
     // Opcodes newer than this library carry nothing it needs.
     []
+}
+
+/// Notes the guilds that come and go. True for the `GUILD_CREATE` of one the bot just joined, not
+/// for those Discord sends at the start or after an outage.
+priv fn session_sees_guild(mut s: Session, name: str, data: str) -> bool {
+    match name {
+        "READY" => {
+            let .Ok(ready) = try bloodycord.internal.decode<Ready>(name, data) else { return false }
+            s.awaited = Set.new()
+            for g in ready.guilds { s.awaited.insert(g.id) }
+            false
+        }
+        "GUILD_CREATE" => {
+            let .Ok(g) = try bloodycord.internal.decode<GuildGone>(name, data) else { return false }
+            !g.unavailable && !s.awaited.remove(g.id)
+        }
+        "GUILD_DELETE" => {
+            let .Ok(g) = try bloodycord.internal.decode<GuildGone>(name, data) else { return false }
+            if g.unavailable { s.awaited.insert(g.id) } else { let _ = s.awaited.remove(g.id) }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Whether a heartbeat should go out now. If `awaiting_ack` is still set then, the server never

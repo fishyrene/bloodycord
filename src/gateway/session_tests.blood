@@ -98,7 +98,7 @@ test "commands are refused for the wrong person, place or pace" {
     assert (try check_use(CommandSpec { owner_only: true, ..spec.clone() }, ctx, [Snowflake.new(8)])) is .Err(_)
     assert (try check_use(CommandSpec { owner_only: true, ..spec.clone() }, ctx, [Snowflake.new(7)])) is .Ok(_)
     assert (try check_use(CommandSpec { permissions: Permissions.of(KICK_MEMBERS), ..spec.clone() }, ctx, [])) is .Ok(_)
-    assert (try check_use(CommandSpec { permissions: Permissions.of(BAN_MEMBERS), ..spec.clone() }, ctx, [])).err() == .Some(Error.Invalid { why: "You need these permissions: BAN_MEMBERS." })
+    assert (try check_use(CommandSpec { permissions: Permissions.of(BAN_MEMBERS), ..spec.clone() }, ctx, [])).err() == .Some(Error.Refused { reason: .NeedsPermissions { needed: Permissions.of(BAN_MEMBERS) } })
     assert (try check_use(CommandSpec { bot_permissions: Permissions.of(BAN_MEMBERS), ..spec.clone() }, ctx, [])) is .Err(_)
     let slow = CommandSpec { cooldown: 5, ..spec.clone() }
     let until: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new())
@@ -108,7 +108,7 @@ test "commands are refused for the wrong person, place or pace" {
     let later = try check_cooldown(slow, Snowflake.new(7), until, 5_000_000_000)
     let _ = std.sync.Mutex.into_inner(move until)
     assert first is .Ok(_) && other is .Ok(_) && later is .Ok(_)
-    assert second.err() == .Some(Error.Invalid { why: "Wait 4 more seconds before using this again." })
+    assert second.err() == .Some(Error.Refused { reason: .Cooldown { seconds: 4 } })
 }
 
 test "a press goes to the handler waiting for it" {
@@ -123,4 +123,16 @@ test "a press goes to the handler waiting for it" {
         assert Collector.collect(mine) is .Some(got) && got.data.custom_id == "yes:1"
         assert Collector.collect(mine) is .None
     }
+}
+
+test "only a guild nobody announced is a new one" {
+    let s = test_session()
+    assert !session_sees_guild(mut s, "READY", "{\"user\":{\"id\":\"1\"},\"session_id\":\"a\",\"resume_gateway_url\":\"\",\"guilds\":[{\"id\":\"5\",\"unavailable\":true}]}")
+    assert !session_sees_guild(mut s, "GUILD_CREATE", "{\"id\":\"5\",\"name\":\"old\"}")
+    assert session_sees_guild(mut s, "GUILD_CREATE", "{\"id\":\"6\",\"name\":\"new\"}")
+    // An outage, then the bot is removed and added again.
+    assert !session_sees_guild(mut s, "GUILD_DELETE", "{\"id\":\"6\",\"unavailable\":true}")
+    assert !session_sees_guild(mut s, "GUILD_CREATE", "{\"id\":\"6\"}")
+    assert !session_sees_guild(mut s, "GUILD_DELETE", "{\"id\":\"6\"}")
+    assert session_sees_guild(mut s, "GUILD_CREATE", "{\"id\":\"6\"}")
 }

@@ -1,43 +1,130 @@
 /// What the bot has seen of its guilds, kept up to date from gateway events.
 namespace bloodycord
 
+/// How much `Cache.With` remembers besides guilds, channels, roles, voice states and the bot's
+/// own member, which are always there.
+@derive(std.Eq)
+pub struct CacheConfig {
+    /// How many messages to keep, the newest of all channels. They are what `before` holds in
+    /// `on_message_edit` and `on_message_delete`.
+    pub messages: u64 = 0,
+    /// Whether to keep members: those who write, and all that `bloodycord.gateway.request_members`
+    /// brings in. They are what `before` holds in `on_member_update` and `on_member_leave`.
+    pub members: bool = false,
+}
+
+/// What the cache held until an event replaced or removed it.
+pub struct Before {
+    pub guild: Option<Guild> = .None,
+    pub member: Option<Member> = .None,
+    pub message: Option<Message> = .None,
+}
+
+/// How much the bot can see.
+@derive(Copy, std.Eq, std.Show)
+pub struct CacheCounts {
+    pub guilds: u64 = 0,
+    pub channels: u64 = 0,
+    /// The members of every guild added up, so someone in two guilds counts twice.
+    pub members: u64 = 0,
+}
+
 pub service Cache {
-    /// Takes in one gateway event.
-    fn apply(name: str, data: str) fails { Error }
+    /// Takes in one gateway event, and gives back what it replaced.
+    fn apply(name: str, data: str) -> Before fails { Error }
     /// The bot's own user, once a shard is ready.
     fn me() -> Option<User>
     fn guild_ids() -> Vec<Snowflake>
-    /// A guild with its channels, threads and roles. Members are left out: there can be very many.
+    /// A guild with its channels, threads and roles. Its `members` and `voice_states` are empty:
+    /// there can be very many, so ask for the one you need.
     fn guild(id: Snowflake) -> Option<Guild>
     fn channel(id: Snowflake) -> Option<Channel>
+    /// The bot itself, or anyone the cache has seen when `CacheConfig.members` is on.
+    fn member(guild: Snowflake, user: Snowflake) -> Option<Member>
+    /// Where `user` is connected to voice in `guild`.
+    fn voice_state(guild: Snowflake, user: Snowflake) -> Option<VoiceState>
+    /// One of the last `CacheConfig.messages` messages.
+    fn message(id: Snowflake) -> Option<Message>
+    fn counts() -> CacheCounts
 }
 
 /// Remembers nothing, for bots that want the memory back.
 pub layer Cache.None: Cache {
-    fn apply(_name: str, _data: str) fails { Error } {}
+    fn apply(_name: str, _data: str) -> Before fails { Error } { Before {} }
     fn me() -> Option<User> { .None }
     fn guild_ids() -> Vec<Snowflake> { [] }
     fn guild(_id: Snowflake) -> Option<Guild> { .None }
     fn channel(_id: Snowflake) -> Option<Channel> { .None }
+    fn member(_guild: Snowflake, _user: Snowflake) -> Option<Member> { .None }
+    fn voice_state(_guild: Snowflake, _user: Snowflake) -> Option<VoiceState> { .None }
+    fn message(_id: Snowflake) -> Option<Message> { .None }
+    fn counts() -> CacheCounts { CacheCounts {} }
 }
 
-priv struct Seen { me: Option<User>, guilds: Map<Snowflake, Guild>, homes: Map<Snowflake, Snowflake> }
+/// Who is in one guild.
+priv struct People { members: Map<Snowflake, Member>, voices: Map<Snowflake, VoiceState> }
 
-priv fn new_seen() -> Seen { Seen { me: .None, guilds: Map.new(), homes: Map.new() } }
-priv fn open_seen() -> std.sync.Mutex<Seen> { std.sync.Mutex.new(new_seen()) }
+priv struct Seen {
+    config: CacheConfig,
+    me: Option<User>,
+    guilds: Map<Snowflake, Guild>,
+    /// The guild each channel is in.
+    homes: Map<Snowflake, Snowflake>,
+    people: Map<Snowflake, People>,
+    messages: Map<Snowflake, Message>,
+    /// The IDs in `messages` as a ring: once it is full, `oldest` is the next to go.
+    order: Vec<Snowflake>,
+    oldest: u64,
+}
+
+priv fn new_seen(move config: CacheConfig) -> Seen {
+    Seen { config, me: .None, guilds: Map.new(), homes: Map.new(), people: Map.new(), messages: Map.new(), order: [], oldest: 0 }
+}
+priv fn open_seen(move config: CacheConfig) -> std.sync.Mutex<Seen> { std.sync.Mutex.new(new_seen(config)) }
 priv fn close_seen(move m: std.sync.Mutex<Seen>) { let _ = std.sync.Mutex.into_inner(move m) }
 
+/// `Cache.With` using the defaults: no messages, and no members but the bot.
 pub layer Cache.Live: Cache {
-    let state: std.sync.Mutex<Seen> = open_seen()
+    let state: std.sync.Mutex<Seen> = open_seen(CacheConfig {})
     defer close_seen(move state)
-    fn apply(name: str, data: str) fails { Error } {
-        let done = state.with { mut s => try apply_event(mut s, name, data) }
-        done?
-    }
+    fn apply(name: str, data: str) -> Before fails { Error } { cache_apply(state, name, data)? }
     fn me() -> Option<User> { state.with { mut s => s.me.clone() } }
     fn guild_ids() -> Vec<Snowflake> { state.with { mut s => s.guilds.keys() } }
     fn guild(id: Snowflake) -> Option<Guild> { state.with { mut s => s.guilds.lookup(id) } }
     fn channel(id: Snowflake) -> Option<Channel> { state.with { mut s => seen_channel(s, id) } }
+    fn member(guild: Snowflake, user: Snowflake) -> Option<Member> { state.with { mut s => seen_member(s, guild, user) } }
+    fn voice_state(guild: Snowflake, user: Snowflake) -> Option<VoiceState> { state.with { mut s => seen_voice(s, guild, user) } }
+    fn message(id: Snowflake) -> Option<Message> { state.with { mut s => s.messages.lookup(id) } }
+    fn counts() -> CacheCounts { state.with { mut s => count_seen(s) } }
+}
+
+/// A cache that also keeps messages or members.
+pub layer Cache.With(move config: CacheConfig): Cache {
+    let state: std.sync.Mutex<Seen> = open_seen(move config)
+    defer close_seen(move state)
+    fn apply(name: str, data: str) -> Before fails { Error } { cache_apply(state, name, data)? }
+    fn me() -> Option<User> { state.with { mut s => s.me.clone() } }
+    fn guild_ids() -> Vec<Snowflake> { state.with { mut s => s.guilds.keys() } }
+    fn guild(id: Snowflake) -> Option<Guild> { state.with { mut s => s.guilds.lookup(id) } }
+    fn channel(id: Snowflake) -> Option<Channel> { state.with { mut s => seen_channel(s, id) } }
+    fn member(guild: Snowflake, user: Snowflake) -> Option<Member> { state.with { mut s => seen_member(s, guild, user) } }
+    fn voice_state(guild: Snowflake, user: Snowflake) -> Option<VoiceState> { state.with { mut s => seen_voice(s, guild, user) } }
+    fn message(id: Snowflake) -> Option<Message> { state.with { mut s => s.messages.lookup(id) } }
+    fn counts() -> CacheCounts { state.with { mut s => count_seen(s) } }
+}
+
+priv fn cache_apply(state: std.sync.Mutex<Seen>, name: str, data: str) -> Before fails { Error } {
+    let done = state.with { mut s => try apply_event(mut s, name, data) }
+    done?
+}
+
+priv fn count_seen(s: Seen) -> CacheCounts {
+    let out = CacheCounts { guilds: s.guilds.len() }
+    s.guilds.for_each { _id, g =>
+        out.channels += g.channels.len()
+        out.members += g.member_count ?? 0
+    }
+    out
 }
 
 priv fn seen_channel(s: Seen, id: Snowflake) -> Option<Channel> {
@@ -48,10 +135,20 @@ priv fn seen_channel(s: Seen, id: Snowflake) -> Option<Channel> {
     .None
 }
 
+priv fn seen_member(s: Seen, guild: Snowflake, user: Snowflake) -> Option<Member> {
+    let .Some(people) = s.people.get_view(guild) else { return .None }
+    people.members.lookup(user)
+}
+
+priv fn seen_voice(s: Seen, guild: Snowflake, user: Snowflake) -> Option<VoiceState> {
+    let .Some(people) = s.people.get_view(guild) else { return .None }
+    people.voices.lookup(user)
+}
+
 @derive(std.Json)
 priv struct GuildEmojis { guild_id: Snowflake, emojis: Vec<Emoji> = [] }
 @derive(std.Json)
-priv struct GuildRef { guild_id: Snowflake }
+priv struct MembersChunk { guild_id: Snowflake, members: Vec<Member> = [] }
 
 /// Puts `c` in place of the channel with its ID, or at the end.
 priv fn put_channel(mut list: Vec<Channel>, move c: Channel) {
@@ -59,13 +156,50 @@ priv fn put_channel(mut list: Vec<Channel>, move c: Channel) {
     list.push(c)
 }
 
-priv fn apply_event(mut s: Seen, name: str, data: str) fails { Error } {
+/// Whether the cache keeps `user` as a member: always the bot itself.
+priv fn keeps(s: Seen, user: Snowflake) -> bool {
+    if s.config.members { return true }
+    if s.me is .Some(me) { me.id == user } else { false }
+}
+
+/// Keeps `member` of `guild` and returns the one it replaces.
+priv fn put_member(mut s: Seen, guild: Snowflake, member: Member) -> Option<Member> {
+    let .Some(user) = member.user else { return .None }
+    if !keeps(s, user.id) { return .None }
+    let people = s.people.remove(guild) ?? People { members: Map.new(), voices: Map.new() }
+    let old = people.members.remove(user.id)
+    people.members.insert(user.id, member.clone())
+    s.people.insert(guild, people)
+    old
+}
+
+priv fn put_message(mut s: Seen, move m: Message) {
+    if s.config.messages == 0 { return }
+    let id = m.id
+    if s.order.len() < s.config.messages {
+        s.order.push(id)
+    } else {
+        let gone = s.order[s.oldest]
+        let _ = s.messages.remove(gone)
+        s.order[s.oldest] = id
+        s.oldest = (s.oldest + 1) % s.config.messages
+    }
+    s.messages.insert(id, m)
+}
+
+priv fn apply_event(mut s: Seen, name: str, data: str) -> Before fails { Error } {
+    let before = Before {}
     match name {
         "READY" => s.me = .Some(bloodycord.internal.decode<Ready>(name, data)?.user)
         "USER_UPDATE" => s.me = .Some(bloodycord.internal.decode<User>(name, data)?)
         "GUILD_CREATE" => {
             let g = bloodycord.internal.decode<Guild>(name, data)?
-            if g.unavailable { return }
+            if g.unavailable { return before }
+            for m in g.members { let _ = put_member(mut s, g.id, m) }
+            let people = s.people.remove(g.id) ?? People { members: Map.new(), voices: Map.new() }
+            people.voices = Map.new()
+            for v in g.voice_states { people.voices.insert(v.user_id, v.clone()) }
+            s.people.insert(g.id, people)
             g.members = []
             g.voice_states = []
             for c in g.channels { s.homes.insert(c.id, g.id) }
@@ -80,30 +214,33 @@ priv fn apply_event(mut s: Seen, name: str, data: str) fails { Error } {
                 g.threads = old.threads.clone()
                 g.member_count = old.member_count
                 g.joined_at = old.joined_at.clone()
+                before.guild = .Some(old)
             }
             s.guilds.insert(g.id, g)
         }
         "GUILD_DELETE" => {
             let gone = bloodycord.internal.decode<GuildGone>(name, data)?
-            if gone.unavailable { return }
-            if s.guilds.lookup(gone.id) is .Some(g) {
+            before.guild = s.guilds.lookup(gone.id)
+            if gone.unavailable { return before }
+            if before.guild is .Some(g) {
                 for c in g.channels { let _ = s.homes.remove(c.id) }
                 for c in g.threads { let _ = s.homes.remove(c.id) }
             }
             let _ = s.guilds.remove(gone.id)
+            let _ = s.people.remove(gone.id)
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             let c = bloodycord.internal.decode<Channel>(name, data)?
-            let home = c.guild_id ?? return
-            let .Some(g) = s.guilds.remove(home) else { return }
+            let home = c.guild_id ?? return before
+            let .Some(g) = s.guilds.remove(home) else { return before }
             s.homes.insert(c.id, home)
             if c.is_thread() { put_channel(mut g.threads, c) } else { put_channel(mut g.channels, c) }
             s.guilds.insert(home, g)
         }
         "CHANNEL_DELETE" | "THREAD_DELETE" => {
             let c = bloodycord.internal.decode<Channel>(name, data)?
-            let home = c.guild_id ?? return
-            let .Some(g) = s.guilds.remove(home) else { return }
+            let home = c.guild_id ?? return before
+            let .Some(g) = s.guilds.remove(home) else { return before }
             let _ = s.homes.remove(c.id)
             g.channels.retain { x => x.id != c.id }
             g.threads.retain { x => x.id != c.id }
@@ -111,29 +248,92 @@ priv fn apply_event(mut s: Seen, name: str, data: str) fails { Error } {
         }
         "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
             let e = bloodycord.internal.decode<RoleEvent>(name, data)?
-            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return before }
             g.roles.retain { r => r.id != e.role.id }
             g.roles.push(e.role)
             s.guilds.insert(e.guild_id, g)
         }
         "GUILD_ROLE_DELETE" => {
             let e = bloodycord.internal.decode<RoleGone>(name, data)?
-            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return before }
             g.roles.retain { r => r.id != e.role_id }
             s.guilds.insert(e.guild_id, g)
         }
         "GUILD_EMOJIS_UPDATE" => {
             let e = bloodycord.internal.decode<GuildEmojis>(name, data)?
-            let .Some(g) = s.guilds.remove(e.guild_id) else { return }
+            let .Some(g) = s.guilds.remove(e.guild_id) else { return before }
             g.emojis = e.emojis
             s.guilds.insert(e.guild_id, g)
         }
-        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
-            let home = bloodycord.internal.decode<GuildRef>(name, data)?.guild_id
-            let .Some(g) = s.guilds.remove(home) else { return }
-            if g.member_count is .Some(n) { g.member_count = .Some(if name == "GUILD_MEMBER_ADD" { n + 1 } else { std.num.max(n, 1) - 1 }) }
-            s.guilds.insert(home, g)
+        "GUILD_MEMBER_ADD" => {
+            let m = bloodycord.internal.decode<Member>(name, data)?
+            let home = m.guild_id ?? return before
+            let _ = put_member(mut s, home, m)
+            count_member(mut s, home, true)
+        }
+        "GUILD_MEMBER_UPDATE" => {
+            let m = bloodycord.internal.decode<Member>(name, data)?
+            before.member = put_member(mut s, m.guild_id ?? return before, m)
+        }
+        "GUILD_MEMBER_REMOVE" => {
+            let gone = bloodycord.internal.decode<MemberGone>(name, data)?
+            if s.people.remove(gone.guild_id) is .Some(people) {
+                before.member = people.members.remove(gone.user.id)
+                s.people.insert(gone.guild_id, people)
+            }
+            count_member(mut s, gone.guild_id, false)
+        }
+        "GUILD_MEMBERS_CHUNK" => {
+            if !s.config.members { return before }
+            let chunk = bloodycord.internal.decode<MembersChunk>(name, data)?
+            for m in chunk.members { let _ = put_member(mut s, chunk.guild_id, m) }
+        }
+        "VOICE_STATE_UPDATE" => {
+            let v = bloodycord.internal.decode<VoiceState>(name, data)?
+            let home = v.guild_id ?? return before
+            let people = s.people.remove(home) ?? People { members: Map.new(), voices: Map.new() }
+            let _ = people.voices.remove(v.user_id)
+            if v.channel_id is .Some(_) { people.voices.insert(v.user_id, v) }
+            s.people.insert(home, people)
+        }
+        "MESSAGE_CREATE" => {
+            if s.config.messages == 0 && !s.config.members { return before }
+            let m = bloodycord.internal.decode<Message>(name, data)?
+            // The member that comes with a message says neither who it is nor where.
+            if m.member is .Some(sent) {
+                if m.guild_id is .Some(home) {
+                    let known = sent.clone()
+                    known.user = m.author.clone()
+                    known.guild_id = .Some(home)
+                    let _ = put_member(mut s, home, known)
+                }
+            }
+            put_message(mut s, m)
+        }
+        "MESSAGE_UPDATE" => {
+            if s.config.messages == 0 { return before }
+            let m = bloodycord.internal.decode<Message>(name, data)?
+            let .Some(old) = s.messages.remove(m.id) else { return before }
+            // Without an author it is only part of a message, so the whole one stays.
+            let id = m.id
+            if m.author is .Some(_) { s.messages.insert(id, m) } else { s.messages.insert(id, old.clone()) }
+            before.message = .Some(old)
+        }
+        "MESSAGE_DELETE" => {
+            if s.config.messages == 0 { return before }
+            before.message = s.messages.remove(bloodycord.internal.decode<MessageDelete>(name, data)?.id)
+        }
+        "MESSAGE_DELETE_BULK" => {
+            if s.config.messages == 0 { return before }
+            for id in bloodycord.internal.decode<MessageDeleteBulk>(name, data)?.ids { let _ = s.messages.remove(id) }
         }
         _ => {}
     }
+    before
+}
+
+priv fn count_member(mut s: Seen, guild: Snowflake, joined: bool) {
+    let .Some(g) = s.guilds.remove(guild) else { return }
+    if g.member_count is .Some(n) { g.member_count = .Some(if joined { n + 1 } else { std.num.max(n, 1) - 1 }) }
+    s.guilds.insert(guild, g)
 }
