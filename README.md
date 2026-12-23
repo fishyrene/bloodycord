@@ -8,7 +8,7 @@ A Discord library for [Blood](https://github.com/anomalyco/blood).
 | [`rpc/`](rpc) | `bloodycord.rpc`: Rich Presence and the rest of the Discord app's local RPC. It needs no token and doesn't use `bloodycord` |
 | [`examples/`](examples) | `pingbot`, a bot, and `presence`, a Rich Presence card |
 
-Made with Blood 0.0.20.
+Made with Blood 0.0.21.
 
 ## A bot
 

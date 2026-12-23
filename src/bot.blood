@@ -316,7 +316,7 @@ priv fn take_event(shard: u64, name: str, data: str, is_new_guild: bool, events:
     let _ = events.try_send(Incoming { shard, name: name.clone(), data: data.clone(), before, is_new_guild })
 }
 
-/// The workers have a loop of their own because Blood 0.0.20 refuses to build a function with two
+/// The workers have a loop of their own because Blood 0.0.21 refuses to build a function with two
 /// loops of forks that reach many services, as those of a bot with several command groups do.
 priv fn run_workers(bot: Running, events: std.sync.Channel<Incoming>, cooldowns: std.sync.Mutex<Map<str, u64>>)
     needs { Rest, Events, CommandSet, Collector, std.Log, std.sys.Clock, std.tasks.Tasks } {
